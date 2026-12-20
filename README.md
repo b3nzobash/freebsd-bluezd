@@ -96,3 +96,9 @@ service bluezd stop; /usr/local/libexec/bluezd -d   # foreground, debug output
 
 [freebsd-nmd](https://github.com/b3nzobash/freebsd-nmd): the same idea for the network applet
 (NetworkManager).
+
+## License
+
+BSD-2-Clause (see `LICENSE`). The files in `patches/` modify bluez-qt and
+PulseAudio, which are LGPL-2.1-or-later, so those changes are under the same
+license as the code they patch.
