@@ -1,0 +1,76 @@
+--- src/modules/oss/module-oss.c.orig
++++ src/modules/oss/module-oss.c
+@@ -1199,8 +1199,19 @@
+                  POLLHUP);
+         }
+ 
+-        /* set a watchdog timeout of one second */
+-        pa_rtpoll_set_timer_relative(u->rtpoll, 1000000);
++        /* FreeBSD: virtual_oss (CUSE) signals POLLOUT only every ~70-200 ms,
++         * so playback was written in bursts and the sink's monitor source
++         * delivered audio in bursts too (Discord screen-share audio dropped
++         * out).  When GETOSPACE works, wake up every half fragment and look
++         * for free space ourselves.  Otherwise: watchdog timeout of 1 s. */
++        if (u->sink && PA_SINK_IS_OPENED(u->sink->thread_info.state) &&
++            !u->use_mmap && u->use_getospace && u->out_fragment_size > 0) {
++            pa_usec_t t = pa_bytes_to_usec(u->out_fragment_size, &u->sink->sample_spec) / 2;
++            if (t < 5000)
++                t = 5000;
++            pa_rtpoll_set_timer_relative(u->rtpoll, t);
++        } else
++            pa_rtpoll_set_timer_relative(u->rtpoll, 1000000);
+ 
+         /* Hmm, nothing to do. Let's sleep */
+         if ((ret = pa_rtpoll_run(u->rtpoll)) < 0) {
+@@ -1506,18 +1517,40 @@
+             u->out_mmap_memblocks = pa_xnew0(pa_memblock*, u->out_nfrags);
+     }
+ 
+-    if (u->sink) {
+-        pa_log_debug("Found hardware mixer track for playback.");
+-        pa_sink_set_get_volume_callback(u->sink, sink_get_volume);
+-        pa_sink_set_set_volume_callback(u->sink, sink_set_volume);
+-        u->sink->n_volume_steps = 101;
+-    }
++    /* Only claim hardware volume when the device really has a mixer with a
++     * matching control; otherwise (virtual_oss devices, record-only mixers)
++     * leave the callbacks unset so PulseAudio applies software volume. */
++    {
++        int mfd, mmask = 0;
++        mfd = open_mixer(u, &mmask);
++        if (mfd >= 0)
++            pa_close(mfd);
++        else
++            mmask = 0;
+ 
+-    if (u->source) {
+-        pa_log_debug("Found hardware mixer track for recording.");
+-        pa_source_set_get_volume_callback(u->source, source_get_volume);
+-        pa_source_set_set_volume_callback(u->source, source_set_volume);
+-        u->source->n_volume_steps = 101;
++        if (u->sink) {
++            if (mmask & (SOUND_MASK_VOLUME|SOUND_MASK_PCM)) {
++                pa_log_debug("Found hardware mixer track for playback.");
++                pa_sink_set_get_volume_callback(u->sink, sink_get_volume);
++                pa_sink_set_set_volume_callback(u->sink, sink_set_volume);
++                u->sink->n_volume_steps = 101;
++            } else {
++                pa_log_info("No playback mixer for %s, using software volume.", u->device_name);
++                pa_sink_enable_decibel_volume(u->sink, true);
++            }
++        }
++
++        if (u->source) {
++            if (mmask & (SOUND_MASK_MIC|SOUND_MASK_IGAIN|SOUND_MASK_RECLEV)) {
++                pa_log_debug("Found hardware mixer track for recording.");
++                pa_source_set_get_volume_callback(u->source, source_get_volume);
++                pa_source_set_set_volume_callback(u->source, source_set_volume);
++                u->source->n_volume_steps = 101;
++            } else {
++                pa_log_info("No recording mixer for %s, using software volume.", u->device_name);
++                pa_source_enable_decibel_volume(u->source, true);
++            }
++        }
+     }
+ go_on:
+ 

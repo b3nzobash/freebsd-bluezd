@@ -1,0 +1,34 @@
+#!/bin/sh
+#
+# PROVIDE: bluezd
+# REQUIRE: DAEMON dbus sdpd
+# BEFORE: LOGIN
+# KEYWORD: shutdown
+#
+# bluezd: BlueZ-compatible D-Bus service (org.bluez) for the netgraph
+# Bluetooth stack; replaces hcsecd (pairing / link keys).
+#   bluezd_enable="YES"
+
+. /etc/rc.subr
+
+name=bluezd
+rcvar=bluezd_enable
+load_rc_config $name
+: ${bluezd_enable:=NO}
+
+pidfile=/var/run/${name}.pid
+procname=/usr/sbin/daemon
+command=/usr/sbin/daemon
+command_args="-r -R 3 -S -T ${name} -P ${pidfile} /usr/local/libexec/bluezd"
+start_precmd=bluezd_prestart
+
+bluezd_prestart()
+{
+	if checkyesno hcsecd_enable || pgrep -q -x hcsecd; then
+		warn "hcsecd is running/enabled; bluezd replaces it — stopping hcsecd"
+		service hcsecd onestop >/dev/null 2>&1
+	fi
+	return 0
+}
+
+run_rc_command "$1"

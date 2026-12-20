@@ -1,0 +1,261 @@
+#!/usr/local/bin/python3.12 -I
+# bluez-pulse — session helper for bluezd: every connected Bluetooth audio
+# device becomes its own PulseAudio sink (and, with HFP, a microphone source),
+# named after the device, so it can be picked in Plasma's volume applet just
+# like on Linux.  A newly connected device becomes the default output.
+# When an application records from a headset's microphone the device is
+# switched to HFP (headset mode) and back to A2DP when recording stops.
+
+import os, sys, json, subprocess, time, re
+import dbus, dbus.mainloop.glib
+from gi.repository import GLib
+
+IF_DEVICE = 'org.bluez.Device1'
+IF_AUDIO = 'org.freebsd.BluezAudio1'
+IF_OM = 'org.freedesktop.DBus.ObjectManager'
+IGNORE_MEDIA = ('Peak detect', 'PlasmaPA-VolumeMeter')
+DEBUG = '-d' in sys.argv
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), 'bluez-pulse:', *a, file=sys.stderr, flush=True)
+
+
+def pactl(*args, json_out=False):
+    cmd = ['pactl'] + (['-f', 'json'] if json_out else []) + list(args)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        log('pactl failed', e)
+        return None
+    if r.returncode != 0:
+        if DEBUG or not json_out:
+            log('pactl', ' '.join(args), '->', r.stderr.strip())
+        return None
+    if json_out:
+        try:
+            return json.loads(r.stdout or 'null')
+        except ValueError:
+            return None
+    return r.stdout.strip()
+
+
+def clean(s):
+    return re.sub(r'[\'"\\]', '', s or '')
+
+
+class Dev:
+    def __init__(self, path):
+        self.path = path
+        self.props = {}       # Device1
+        self.audio = {}       # BluezAudio1
+        self.module = None
+        self.want_hfp = False
+        self.switch_timer = None
+
+    @property
+    def tag(self):
+        return self.path.rsplit('/dev_', 1)[-1]
+
+    @property
+    def sink(self):
+        return 'bluez_output.' + self.tag
+
+    @property
+    def source(self):
+        return 'bluez_input.' + self.tag
+
+    def name(self):
+        return clean(str(self.props.get('Alias') or self.props.get('Name') or self.tag))
+
+    def has_hfp(self):
+        return 'hfp' in [str(p) for p in self.audio.get('Profiles', [])]
+
+
+class Helper:
+    def __init__(self):
+        self.bus = dbus.SystemBus()
+        self.devs = {}
+        self.sub = None
+        self.unload_stale()
+        self.bus.add_signal_receiver(self.on_props, 'PropertiesChanged',
+                                     'org.freedesktop.DBus.Properties', 'org.bluez',
+                                     path_keyword='path')
+        self.bus.add_signal_receiver(self.on_added, 'InterfacesAdded', IF_OM, 'org.bluez')
+        self.bus.add_signal_receiver(self.on_removed, 'InterfacesRemoved', IF_OM, 'org.bluez')
+        self.bus.watch_name_owner('org.bluez', self.on_owner)
+        self.start_subscribe()
+
+    # -- bluez side
+    def on_owner(self, owner):
+        if not owner:
+            log('bluezd gone')
+            for d in list(self.devs.values()):
+                self.unload(d)
+            self.devs.clear()
+            return
+        try:
+            om = dbus.Interface(self.bus.get_object('org.bluez', '/'), IF_OM)
+            for path, ifs in om.GetManagedObjects().items():
+                self.on_added(path, ifs)
+        except dbus.DBusException as e:
+            log('GetManagedObjects failed', e)
+
+    def on_added(self, path, ifs):
+        path = str(path)
+        if IF_AUDIO not in ifs and IF_DEVICE not in ifs:
+            return
+        d = self.devs.get(path) or self.devs.setdefault(path, Dev(path))
+        if IF_DEVICE in ifs:
+            d.props.update(ifs[IF_DEVICE])
+        if IF_AUDIO in ifs:
+            d.audio.update(ifs[IF_AUDIO])
+        self.sync(d)
+
+    def on_removed(self, path, ifs):
+        d = self.devs.get(str(path))
+        if d and (IF_DEVICE in ifs or IF_AUDIO in ifs):
+            self.unload(d)
+            if IF_DEVICE in ifs:
+                self.devs.pop(str(path), None)
+
+    def on_props(self, iface, changed, invalidated, path=None):
+        d = self.devs.get(str(path))
+        if not d:
+            if iface not in (IF_AUDIO, IF_DEVICE):
+                return
+            d = self.devs.setdefault(str(path), Dev(str(path)))
+        if iface == IF_AUDIO:
+            d.audio.update(changed)
+        elif iface == IF_DEVICE:
+            old = d.name()
+            d.props.update(changed)
+            if d.module is not None and d.name() != old:
+                self.describe(d)
+        else:
+            return
+        self.sync(d)
+
+    # -- pulse side
+    def sync(self, d):
+        active = bool(d.audio.get('Active')) and bool(d.audio.get('Dsp'))
+        if active and d.module is None:
+            self.load(d)
+        elif not active and d.module is not None:
+            self.unload(d)
+
+    def load(self, d):
+        dsp = str(d.audio['Dsp'])
+        if not os.path.exists(dsp):
+            GLib.timeout_add(500, lambda: self.sync(d) and False)
+            return
+        ff = str(d.audio.get('FormFactor') or 'headset')
+        icon = {'headphone': 'audio-headphones', 'speaker': 'audio-speakers',
+                'portable': 'audio-speakers', 'hifi': 'audio-speakers',
+                'car': 'audio-car'}.get(ff, 'audio-headset')
+        common = "device.bus=bluetooth device.form_factor=%s device.icon_name=%s-bluetooth api.bluez5.path=%s" % (ff, icon, d.path)
+        args = ['module-oss', 'device=' + dsp, 'mmap=0', 'fragments=16', 'fragment_size=1024', 'sink_name=' + d.sink,
+                'sink_properties="device.description=\'%s\' %s"' % (d.name(), common)]
+        if d.has_hfp():
+            args += ['record=1', 'source_name=' + d.source,
+                     'source_properties="device.description=\'%s (microphone)\' %s"' % (d.name(), common)]
+        else:
+            args += ['record=0']
+        idx = pactl('load-module', *args)
+        if idx is None or not idx.isdigit():
+            log('cannot create sink for', d.name())
+            return
+        d.module = idx
+        log('sink %s (%s) loaded as module %s' % (d.sink, d.name(), idx))
+        pactl('set-default-sink', d.sink)
+
+    def describe(self, d):
+        pactl('update-sink-proplist', d.sink, "device.description=%s" % d.name())
+        if d.has_hfp():
+            pactl('update-source-proplist', d.source, "device.description=%s (microphone)" % d.name())
+
+    def unload(self, d):
+        if d.module is not None:
+            pactl('unload-module', d.module)
+            log('module %s (%s) unloaded' % (d.module, d.name()))
+            d.module = None
+        d.want_hfp = False
+
+    def unload_stale(self):
+        for m in pactl('list', 'modules', json_out=True) or []:
+            if m.get('name') == 'module-oss' and 'bluez_output.' in (m.get('argument') or ''):
+                pactl('unload-module', str(m.get('index')))
+
+    # -- headset autoswitch
+    def start_subscribe(self):
+        try:
+            self.sub = subprocess.Popen(['pactl', 'subscribe'], stdout=subprocess.PIPE, text=True, bufsize=1)
+        except OSError as e:
+            log('pactl subscribe failed', e)
+            return
+        GLib.io_add_watch(self.sub.stdout, GLib.IO_IN | GLib.IO_HUP, self.on_sub)
+
+    def resubscribe(self):
+        # wait until the (new) pulse server answers, then reload our sinks
+        if pactl('info') is None:
+            return True
+        self.start_subscribe()
+        for d in list(self.devs.values()):
+            self.sync(d)
+        return False
+
+    def on_sub(self, f, cond):
+        line = f.readline()
+        if not line:
+            log('pactl subscribe ended; restarting')
+            for d in list(self.devs.values()):
+                d.module = None      # pulse probably restarted; reload sinks
+            GLib.timeout_add_seconds(3, self.resubscribe)
+            return False
+        if 'source-output' in line:
+            GLib.timeout_add(200, self.check_recording)
+        return True
+
+    def check_recording(self):
+        hfp_devs = [d for d in self.devs.values() if d.module is not None and d.has_hfp()]
+        if not hfp_devs:
+            return False
+        sources = {s.get('index'): s.get('name') for s in pactl('list', 'sources', json_out=True) or []}
+        busy = set()
+        for so in pactl('list', 'source-outputs', json_out=True) or []:
+            p = so.get('properties') or {}
+            if p.get('media.name') in IGNORE_MEDIA or so.get('corked'):
+                continue
+            busy.add(sources.get(so.get('source')))
+        for d in hfp_devs:
+            want = d.source in busy
+            if want != d.want_hfp:
+                d.want_hfp = want
+                if d.switch_timer:
+                    GLib.source_remove(d.switch_timer)
+                # go to HFP immediately; return to A2DP after a short grace period
+                d.switch_timer = GLib.timeout_add(100 if want else 2000, self.apply_profile, d)
+        return False
+
+    def apply_profile(self, d):
+        d.switch_timer = None
+        prof = 'hfp' if d.want_hfp else 'a2dp'
+        if str(d.audio.get('Profile')) == prof:
+            return False
+        try:
+            dev = dbus.Interface(self.bus.get_object('org.bluez', d.path), IF_AUDIO)
+            dev.SetProfile(prof)
+            log('%s -> %s' % (d.name(), prof))
+        except dbus.DBusException as e:
+            log('SetProfile failed', e)
+        return False
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    Helper()
+    GLib.MainLoop().run()
+
+
+if __name__ == '__main__':
+    main()

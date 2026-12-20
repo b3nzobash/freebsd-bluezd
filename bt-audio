@@ -1,0 +1,128 @@
+#!/usr/local/bin/python3.12 -I
+"""bt-audio — Bluetooth from the command line (through bluezd, same as the KDE applet)
+  bt-audio                     list devices and their state
+  bt-audio scan [sec]          search for nearby devices
+  bt-audio pair ADDR           pair (PIN 0000)
+  bt-audio on ADDR|name        connect
+  bt-audio off ADDR|name       disconnect
+  bt-audio headset ADDR|name   headset mode (HFP: audio + microphone)
+  bt-audio music ADDR|name     music mode (A2DP, high quality)
+  bt-audio forget ADDR|name    forget the device
+Pick the output device in the KDE volume applet (every device is separate)."""
+import sys, time
+import warnings
+warnings.filterwarnings('ignore', category=DeprecationWarning)
+import dbus, dbus.service, dbus.mainloop.glib
+from gi.repository import GLib
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SystemBus()
+AD = '/org/bluez/hci0'
+
+
+def objs():
+    om = dbus.Interface(bus.get_object('org.bluez', '/'), 'org.freedesktop.DBus.ObjectManager')
+    return om.GetManagedObjects()
+
+
+def devices():
+    return {str(p): i for p, i in objs().items() if 'org.bluez.Device1' in i}
+
+
+def find(key):
+    key = key.lower()
+    for p, i in devices().items():
+        d = i['org.bluez.Device1']
+        if key in (str(d['Address']).lower(), str(d.get('Alias', '')).lower()) or key in str(d.get('Alias', '')).lower():
+            return p
+    sys.exit('bt-audio: device not found: ' + key)
+
+
+def show():
+    for p, i in sorted(devices().items()):
+        d = i['org.bluez.Device1']
+        a = i.get('org.freebsd.BluezAudio1', {})
+        st = []
+        if d['Paired']:
+            st.append('paired')
+        if d['Connected']:
+            st.append('connected')
+        if a.get('Active'):
+            st.append('audio: %s %s' % (a['Profile'], a['Dsp']))
+        print('%s  %-34s %s' % (d['Address'], d.get('Alias', ''), ', '.join(st)))
+
+
+class Agent(dbus.service.Object):
+    @dbus.service.method('org.bluez.Agent1', in_signature='o', out_signature='s')
+    def RequestPinCode(self, dev):
+        print('PIN: 0000')
+        return '0000'
+
+    @dbus.service.method('org.bluez.Agent1')
+    def Cancel(self):
+        pass
+
+    @dbus.service.method('org.bluez.Agent1')
+    def Release(self):
+        pass
+
+
+def main(a):
+    if not a:
+        return show()
+    cmd = a[0]
+    if cmd in ('-h', '--help', 'help'):
+        return print(__doc__)
+    if cmd == 'scan':
+        ad = dbus.Interface(bus.get_object('org.bluez', AD), 'org.bluez.Adapter1')
+        ad.StartDiscovery()
+        print('Scanning...')
+        loop = GLib.MainLoop()
+        GLib.timeout_add_seconds(int(a[1]) if len(a) > 1 else 12, loop.quit)
+        loop.run()
+        ad.StopDiscovery()
+        return show()
+    if len(a) < 2:
+        sys.exit(__doc__)
+    path = find(a[1]) if cmd != 'pair' or ':' not in a[1] else AD + '/dev_' + a[1].upper().replace(':', '_')
+    dev = dbus.Interface(bus.get_object('org.bluez', path), 'org.bluez.Device1')
+    if cmd == 'pair':
+        Agent(bus, '/bt_audio_agent')
+        mgr = dbus.Interface(bus.get_object('org.bluez', '/org/bluez'), 'org.bluez.AgentManager1')
+        mgr.RegisterAgent('/bt_audio_agent', 'KeyboardOnly')
+        # Pair asynchronously: a blocking call would not dispatch the
+        # RequestPinCode call bluezd sends back to our agent meanwhile, and the
+        # remote then gives up (HCI status 0x08).
+        loop, res = GLib.MainLoop(), []
+        dev.Pair(timeout=90, reply_handler=lambda: (res.append(None), loop.quit()),
+                 error_handler=lambda e: (res.append(e), loop.quit()))
+        print('Pairing... (put the headphones in pairing mode)')
+        loop.run()
+        try:
+            mgr.UnregisterAgent('/bt_audio_agent')
+        except dbus.DBusException:
+            pass
+        if res[0] is not None:
+            raise res[0]
+        dbus.Interface(bus.get_object('org.bluez', path), 'org.freedesktop.DBus.Properties').Set(
+            'org.bluez.Device1', 'Trusted', True)
+        dev.Connect(timeout=40)
+    elif cmd == 'on':
+        dev.Connect(timeout=40)
+    elif cmd == 'off':
+        dev.Disconnect()
+    elif cmd in ('headset', 'hfp', 'music', 'a2dp'):
+        dbus.Interface(bus.get_object('org.bluez', path), 'org.freebsd.BluezAudio1').SetProfile(
+            'hfp' if cmd in ('headset', 'hfp') else 'a2dp')
+    elif cmd == 'forget':
+        dbus.Interface(bus.get_object('org.bluez', AD), 'org.bluez.Adapter1').RemoveDevice(path)
+    else:
+        sys.exit(__doc__)
+    time.sleep(0.5)
+    show()
+
+
+try:
+    main(sys.argv[1:])
+except dbus.DBusException as e:
+    sys.exit('bt-audio: %s' % (e.get_dbus_message() or e.get_dbus_name()))

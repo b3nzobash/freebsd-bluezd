@@ -1,0 +1,1543 @@
+#!/usr/local/bin/python3.12 -I
+# bluezd — BlueZ-compatible D-Bus service (org.bluez) for FreeBSD's netgraph
+# Bluetooth stack, so that KDE Bluedevil (and anything else written against
+# BlueZ 5) works unmodified.
+#
+# Scope: BR/EDR (classic) only, one adapter (ubt0hci -> /org/bluez/hci0),
+# legacy PIN pairing via org.bluez.Agent1, link keys stored by us (replaces
+# hcsecd).  Audio devices (A2DP sink / HFP) get their own virtual_oss
+# instance (/dev/dsp.<alias>) while connected; the per-device state is
+# exported as org.freebsd.BluezAudio1 for the session helper that turns it
+# into a PulseAudio sink/source.
+
+import os, sys, json, socket, struct, subprocess, threading, time, syslog, signal, re
+import warnings
+warnings.filterwarnings('ignore', category=DeprecationWarning)
+import dbus, dbus.service, dbus.mainloop.glib
+from gi.repository import GLib
+
+NODE = os.environ.get('BLUEZD_NODE', 'ubt0hci')
+STATE_DIR = os.environ.get('BLUEZD_STATE_DIR', '/var/db/bluezd')
+STATE_FILE = STATE_DIR + '/state.json'
+HOSTS = '/etc/bluetooth/hosts'
+HCSECD_KEYS = '/var/db/hcsecd.keys'
+HCSECD_CONF = '/etc/bluetooth/hcsecd.conf'
+VOSS = '/usr/sbin/virtual_oss'
+VOSS_CMD = '/usr/sbin/virtual_oss_cmd'
+DEBUG = '-d' in sys.argv
+USE_SESSION = '--session' in sys.argv     # testing on a private bus
+NO_SECURITY = '--no-security' in sys.argv # testing while hcsecd still runs
+
+ADAPTER_PATH = '/org/bluez/hci0'
+IF_ADAPTER = 'org.bluez.Adapter1'
+IF_DEVICE = 'org.bluez.Device1'
+IF_AGENTMGR = 'org.bluez.AgentManager1'
+IF_PROFMGR = 'org.bluez.ProfileManager1'
+IF_AGENT = 'org.bluez.Agent1'
+IF_AUDIO = 'org.freebsd.BluezAudio1'
+IF_PROPS = 'org.freedesktop.DBus.Properties'
+IF_OM = 'org.freedesktop.DBus.ObjectManager'
+
+DUMMY_ADDRS = {'00:00:00:00:00:00', '00:01:02:03:04:05', '00:11:22:33:44:55'}
+
+
+def log(msg, prio=syslog.LOG_INFO):
+    syslog.syslog(prio, msg)
+    if DEBUG:
+        print(time.strftime('%H:%M:%S'), msg, file=sys.stderr, flush=True)
+
+
+def dbg(msg):
+    if DEBUG:
+        print(time.strftime('%H:%M:%S'), msg, file=sys.stderr, flush=True)
+
+
+class BluezError(dbus.exceptions.DBusException):
+    def __init__(self, name, msg=''):
+        super().__init__(msg or name, name='org.bluez.Error.' + name)
+
+
+# ---------------------------------------------------------------- helpers
+
+def uuid16(u):
+    return '%08x-0000-1000-8000-00805f9b34fb' % u
+
+
+UUID_A2DP_SINK = uuid16(0x110b)
+UUID_A2DP_SRC = uuid16(0x110a)
+UUID_HSP = uuid16(0x1108)
+UUID_HFP = uuid16(0x111e)
+
+
+def addr_to_bytes(a):
+    return bytes(reversed(bytes.fromhex(a.replace(':', ''))))
+
+
+def bytes_to_addr(b):
+    return ':'.join('%02x' % x for x in reversed(b[:6]))
+
+
+def path_of(addr):
+    return ADAPTER_PATH + '/dev_' + addr.upper().replace(':', '_')
+
+
+def run(*args, timeout=10):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except Exception as e:
+        return -1, str(e)
+
+
+def hccontrol(*args):
+    return run('hccontrol', '-N', '-n', NODE, *args)
+
+
+def icon_of(cls):
+    if not cls:
+        return None
+    major = (cls >> 8) & 0x1f
+    minor = (cls >> 2) & 0x3f
+    if major == 1:
+        return 'computer'
+    if major == 2:
+        return 'phone'
+    if major == 3:
+        return 'network-wireless'
+    if major == 4:
+        if minor in (1, 2):
+            return 'audio-headset'
+        if minor == 6:
+            return 'audio-headphones'
+        if minor in (5, 7, 8, 10):
+            return 'audio-speakers'
+        if minor in (11, 12, 13, 14, 15, 16, 17):
+            return 'camera-video' if minor in (12, 13, 15) else 'video-display'
+        return 'audio-card'
+    if major == 5:
+        sub = minor & 0x0f
+        kbd_mouse = minor >> 4
+        if sub in (1, 2):
+            return 'input-gaming'
+        if sub == 5:
+            return 'input-tablet'
+        if kbd_mouse == 1:
+            return 'input-keyboard'
+        if kbd_mouse == 2:
+            return 'input-mouse'
+        return 'input-mouse' if kbd_mouse == 3 else 'input-keyboard'
+    if major == 6:
+        if minor & 0x20:
+            return 'printer'
+        if minor & 0x08:
+            return 'camera-photo'
+        return 'scanner' if minor & 0x10 else 'video-display'
+    return None
+
+
+def form_factor_of(cls):
+    if not cls or ((cls >> 8) & 0x1f) != 4:
+        return 'headset'
+    minor = (cls >> 2) & 0x3f
+    return {1: 'headset', 2: 'handsfree', 6: 'headphone', 5: 'speaker',
+            7: 'portable', 8: 'car', 10: 'hifi'}.get(minor, 'headset')
+
+
+# ---------------------------------------------------------------- SDP
+
+def sdp_parse(b, i=0):
+    d = b[i]
+    t, sz = d >> 3, d & 7
+    i += 1
+    if t == 0:
+        return None, i
+    if sz < 5:
+        n = (1, 2, 4, 8, 16)[sz]
+    else:
+        k = (1, 2, 4)[sz - 5]
+        n = int.from_bytes(b[i:i + k], 'big')
+        i += k
+    v = b[i:i + n]
+    i += n
+    if t in (6, 7):
+        out, j = [], 0
+        while j < len(v):
+            x, j = sdp_parse(v, j)
+            out.append(x)
+        return out, i
+    if t == 1:
+        return int.from_bytes(v, 'big'), i
+    if t == 2:
+        return int.from_bytes(v, 'big', signed=True), i
+    if t == 3:
+        if len(v) == 16:
+            h = v.hex()
+            return ('uuid', '%s-%s-%s-%s-%s' % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])), i
+        return ('uuid', uuid16(int.from_bytes(v, 'big'))), i
+    if t in (4, 8):
+        return v.decode('utf-8', 'replace'), i
+    if t == 5:
+        return bool(v[0]), i
+    return v, i
+
+
+def sdp_query(addr):
+    """Return (uuids, modalias) of all services of a remote device."""
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+    s.settimeout(15)
+    try:
+        s.connect((addr, 1))
+        pat = b'\x35\x03\x19\x01\x00'                   # DES { UUID16 L2CAP }
+        attrs = b'\x35\x05\x0a\x00\x00\xff\xff'         # all attributes
+        cont, data, tid = b'\x00', b'', 1
+        while True:
+            p = pat + struct.pack('>H', 0xffff) + attrs + cont
+            s.send(struct.pack('>BHH', 6, tid, len(p)) + p)
+            tid += 1
+            r = s.recv(65536)
+            if r[0] != 7:
+                raise OSError('SDP error pdu %d' % r[0])
+            bc = struct.unpack('>H', r[5:7])[0]
+            data += r[7:7 + bc]
+            cont = r[7 + bc:]
+            if not cont or cont[0] == 0:
+                break
+    finally:
+        s.close()
+    records, _ = sdp_parse(data)
+    uuids, modalias = [], None
+    for rec in records or []:
+        a = dict(zip(rec[0::2], rec[1::2]))
+        for u in a.get(1) or []:
+            if isinstance(u, tuple) and u[1] not in uuids:
+                uuids.append(u[1])
+        if uuid16(0x1200) in [u[1] for u in (a.get(1) or []) if isinstance(u, tuple)]:
+            try:
+                src = 'bluetooth' if a.get(0x205, 1) == 1 else 'usb'
+                modalias = '%s:v%04Xp%04Xd%04X' % (src, a[0x201], a[0x202], a[0x203])
+            except KeyError:
+                pass
+    return uuids, modalias
+
+
+# ---------------------------------------------------------------- HCI
+
+class HCI:
+    def __init__(self, node, on_event, on_error):
+        self.on_event, self.on_error = on_event, on_error
+        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+        s.bind(node.encode())
+        s.connect(node.encode())
+        filt = bytearray(16)
+        filt[0] = 1 << 3            # packet type 4 (event) -> bit 3
+        filt[8:16] = b'\xff' * 8    # all events
+        s.setsockopt(socket.SOL_HCI, socket.HCI_FILTER, bytes(filt))
+        self.sock = s
+        self.watch = GLib.io_add_watch(s.fileno(), GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP, self._read)
+
+    def close(self):
+        if self.watch:
+            GLib.source_remove(self.watch)
+            self.watch = None
+        self.sock.close()
+
+    def _read(self, fd, cond):
+        try:
+            pkt = self.sock.recv(1024)
+        except OSError as e:
+            self.watch = None
+            GLib.idle_add(self.on_error, e)
+            return False
+        if cond & (GLib.IO_ERR | GLib.IO_HUP) and not pkt:
+            self.watch = None
+            GLib.idle_add(self.on_error, OSError('HCI hangup'))
+            return False
+        if len(pkt) >= 3 and pkt[0] == 4:
+            try:
+                self.on_event(pkt[1], pkt[3:3 + pkt[2]])
+            except Exception as e:
+                log('event 0x%02x handler failed: %r' % (pkt[1], e), syslog.LOG_ERR)
+                if DEBUG:
+                    import traceback
+                    traceback.print_exc()
+        return True
+
+    def cmd(self, ogf, ocf, params=b''):
+        op = (ogf << 10) | ocf
+        dbg('HCI cmd %04x %s' % (op, params.hex()))
+        self.sock.send(bytes([1]) + struct.pack('<HB', op, len(params)) + params)
+
+
+OP_INQUIRY = (0x01, 0x01)
+OP_INQUIRY_CANCEL = (0x01, 0x02)
+OP_CREATE_CON = (0x01, 0x05)
+OP_DISCONNECT = (0x01, 0x06)
+OP_LINK_KEY_REPLY = (0x01, 0x0b)
+OP_LINK_KEY_NEG = (0x01, 0x0c)
+OP_PIN_REPLY = (0x01, 0x0d)
+OP_PIN_NEG = (0x01, 0x0e)
+OP_AUTH_REQ = (0x01, 0x11)
+OP_NAME_REQ = (0x01, 0x19)
+OP_CHANGE_PTYPE = (0x01, 0x0f)
+OP_WRITE_INQ_MODE = (0x03, 0x45)
+OP_WRITE_PAGE_TIMEOUT = (0x03, 0x18)
+
+
+def opcode(t):
+    return (t[0] << 10) | t[1]
+
+
+# ---------------------------------------------------------------- D-Bus base
+
+def props_dict(d):
+    return dbus.Dictionary(d, signature='sv')
+
+
+class PropObject(dbus.service.Object):
+    def __init__(self, bus, path):
+        self.path = path
+        super().__init__(bus, path)
+
+    def interfaces(self):
+        return {}
+
+    def props(self, iface):
+        return self.interfaces().get(iface, {})
+
+    def set_prop(self, iface, name, value):
+        raise dbus.exceptions.DBusException('Property %s is read-only' % name,
+                                            name='org.freedesktop.DBus.Error.PropertyReadOnly')
+
+    @dbus.service.method(IF_PROPS, in_signature='ss', out_signature='v')
+    def Get(self, iface, name):
+        p = self.props(iface)
+        if name not in p:
+            raise dbus.exceptions.DBusException('No such property ' + name,
+                                                name='org.freedesktop.DBus.Error.InvalidArgs')
+        return p[name]
+
+    @dbus.service.method(IF_PROPS, in_signature='s', out_signature='a{sv}')
+    def GetAll(self, iface):
+        return props_dict(self.props(iface))
+
+    @dbus.service.method(IF_PROPS, in_signature='ssv', out_signature='')
+    def Set(self, iface, name, value):
+        self.set_prop(iface, name, value)
+
+    @dbus.service.signal(IF_PROPS, signature='sa{sv}as')
+    def PropertiesChanged(self, iface, changed, invalidated):
+        pass
+
+    def changed(self, iface, *names):
+        p = self.props(iface)
+        ch = {n: p[n] for n in names if n in p}
+        inv = [n for n in names if n not in p]
+        self.PropertiesChanged(iface, props_dict(ch), dbus.Array(inv, signature='s'))
+
+
+class Root(dbus.service.Object):
+    def __init__(self, bus, core):
+        self.core = core
+        super().__init__(bus, '/')
+
+    @dbus.service.method(IF_OM, out_signature='a{oa{sa{sv}}}')
+    def GetManagedObjects(self):
+        out = {}
+        for obj in self.core.managed():
+            out[dbus.ObjectPath(obj.path)] = dbus.Dictionary(
+                {i: props_dict(p) for i, p in obj.interfaces().items()}, signature='sa{sv}')
+        return dbus.Dictionary(out, signature='oa{sa{sv}}')
+
+    @dbus.service.signal(IF_OM, signature='oa{sa{sv}}')
+    def InterfacesAdded(self, path, ifaces):
+        pass
+
+    @dbus.service.signal(IF_OM, signature='oas')
+    def InterfacesRemoved(self, path, ifaces):
+        pass
+
+    def added(self, obj, only=None):
+        ifs = obj.interfaces()
+        if only:
+            ifs = {k: v for k, v in ifs.items() if k in only}
+        self.InterfacesAdded(dbus.ObjectPath(obj.path), dbus.Dictionary(
+            {i: props_dict(p) for i, p in ifs.items()}, signature='sa{sv}'))
+
+    def removed(self, obj, ifaces=None):
+        self.InterfacesRemoved(dbus.ObjectPath(obj.path),
+                               dbus.Array(ifaces or list(obj.interfaces()), signature='s'))
+
+
+class BluezManager(PropObject):
+    """/org/bluez: AgentManager1 + ProfileManager1."""
+
+    def __init__(self, bus, core):
+        self.core = core
+        super().__init__(bus, '/org/bluez')
+
+    def interfaces(self):
+        return {IF_AGENTMGR: {}, IF_PROFMGR: {}}
+
+    @dbus.service.method(IF_AGENTMGR, in_signature='os', sender_keyword='sender')
+    def RegisterAgent(self, path, cap, sender=None):
+        self.core.register_agent(sender, str(path), str(cap))
+
+    @dbus.service.method(IF_AGENTMGR, in_signature='o', sender_keyword='sender')
+    def UnregisterAgent(self, path, sender=None):
+        self.core.unregister_agent(sender, str(path))
+
+    @dbus.service.method(IF_AGENTMGR, in_signature='o', sender_keyword='sender')
+    def RequestDefaultAgent(self, path, sender=None):
+        self.core.default_agent(sender, str(path))
+
+    @dbus.service.method(IF_PROFMGR, in_signature='osa{sv}', sender_keyword='sender')
+    def RegisterProfile(self, path, uuid, opts, sender=None):
+        log('RegisterProfile %s from %s ignored (not supported)' % (uuid, sender))
+
+    @dbus.service.method(IF_PROFMGR, in_signature='o')
+    def UnregisterProfile(self, path):
+        pass
+
+
+# ---------------------------------------------------------------- Adapter
+
+class Adapter(PropObject):
+    def __init__(self, bus, core):
+        self.core = core
+        super().__init__(bus, ADAPTER_PATH)
+
+    def interfaces(self):
+        c = self.core
+        return {IF_ADAPTER: {
+            'Address': dbus.String(c.address),
+            'AddressType': dbus.String('public'),
+            'Name': dbus.String(c.local_name),
+            'Alias': dbus.String(c.state.get('alias') or c.local_name),
+            'Class': dbus.UInt32(c.local_class),
+            'Powered': dbus.Boolean(c.powered),
+            'PowerState': dbus.String('on' if c.powered else 'off'),
+            'Discoverable': dbus.Boolean(c.discoverable),
+            'DiscoverableTimeout': dbus.UInt32(c.state.get('discoverable_timeout', 180)),
+            'Pairable': dbus.Boolean(c.state.get('pairable', True)),
+            'PairableTimeout': dbus.UInt32(0),
+            'Discovering': dbus.Boolean(c.discovering),
+            'UUIDs': dbus.Array([uuid16(0x1200), uuid16(0x110a), uuid16(0x110c),
+                                 uuid16(0x111f)], signature='s'),
+            'Modalias': dbus.String('usb:v8087p0026d0000'),
+            'Roles': dbus.Array(['central', 'peripheral'], signature='s'),
+        }}
+
+    def set_prop(self, iface, name, value):
+        c = self.core
+        if iface != IF_ADAPTER:
+            return super().set_prop(iface, name, value)
+        if name == 'Powered':
+            c.set_powered(bool(value))
+        elif name == 'Discoverable':
+            c.set_discoverable(bool(value))
+        elif name == 'DiscoverableTimeout':
+            c.state['discoverable_timeout'] = int(value)
+            c.save()
+            self.changed(IF_ADAPTER, 'DiscoverableTimeout')
+        elif name == 'Pairable':
+            c.state['pairable'] = bool(value)
+            c.save()
+            self.changed(IF_ADAPTER, 'Pairable')
+        elif name == 'PairableTimeout':
+            pass
+        elif name == 'Alias':
+            c.set_alias(str(value))
+        else:
+            super().set_prop(iface, name, value)
+
+    @dbus.service.method(IF_ADAPTER, sender_keyword='sender')
+    def StartDiscovery(self, sender=None):
+        self.core.start_discovery(sender)
+
+    @dbus.service.method(IF_ADAPTER, sender_keyword='sender')
+    def StopDiscovery(self, sender=None):
+        self.core.stop_discovery(sender)
+
+    @dbus.service.method(IF_ADAPTER, in_signature='o')
+    def RemoveDevice(self, path):
+        self.core.remove_device(str(path))
+
+    @dbus.service.method(IF_ADAPTER, in_signature='a{sv}')
+    def SetDiscoveryFilter(self, f):
+        pass
+
+    @dbus.service.method(IF_ADAPTER, out_signature='as')
+    def GetDiscoveryFilters(self):
+        return dbus.Array(['Transport', 'DuplicateData', 'Discoverable', 'Pattern'], signature='s')
+
+
+# ---------------------------------------------------------------- Device
+
+class Device(PropObject):
+    def __init__(self, bus, core, addr, info):
+        self.core = core
+        self.addr = addr
+        self.info = info          # persistent dict (part of state)
+        self.handle = None
+        self.rssi = None
+        self.last_seen = time.time()
+        self.audio = None         # AudioInstance
+        self.sdp_busy = False
+        self.grace = None         # timer while waiting for a reconnect
+        super().__init__(bus, path_of(addr))
+
+    # -- state
+    @property
+    def paired(self):
+        return bool(self.info.get('key'))
+
+    @property
+    def connected(self):
+        return self.handle is not None
+
+    def name(self):
+        return self.info.get('name')
+
+    def display_name(self):
+        return self.info.get('alias') or self.info.get('name') or self.addr.upper().replace(':', '-')
+
+    def is_audio(self):
+        u = self.info.get('uuids') or []
+        return UUID_A2DP_SINK in u or UUID_HFP in u
+
+    def profiles(self):
+        u = self.info.get('uuids') or []
+        p = []
+        if UUID_A2DP_SINK in u:
+            p.append('a2dp')
+        if UUID_HFP in u:
+            p.append('hfp')
+        return p
+
+    def interfaces(self):
+        i = self.info
+        d = {
+            'Address': dbus.String(self.addr.upper()),
+            'AddressType': dbus.String('public'),
+            'Alias': dbus.String(self.display_name()),
+            'Paired': dbus.Boolean(self.paired),
+            'Bonded': dbus.Boolean(self.paired),
+            'Trusted': dbus.Boolean(i.get('trusted', False)),
+            'Blocked': dbus.Boolean(i.get('blocked', False)),
+            'Connected': dbus.Boolean(self.connected),
+            'LegacyPairing': dbus.Boolean(True),
+            'UUIDs': dbus.Array(i.get('uuids') or [], signature='s'),
+            'Adapter': dbus.ObjectPath(ADAPTER_PATH),
+            'ServicesResolved': dbus.Boolean(self.connected and bool(i.get('uuids'))),
+            'WakeAllowed': dbus.Boolean(False),
+        }
+        if i.get('name'):
+            d['Name'] = dbus.String(i['name'])
+        if i.get('class'):
+            d['Class'] = dbus.UInt32(i['class'])
+        ic = icon_of(i.get('class')) or ('audio-headset' if self.is_audio() else None)
+        if ic:
+            d['Icon'] = dbus.String(ic)
+        if self.rssi is not None:
+            d['RSSI'] = dbus.Int16(self.rssi)
+        if i.get('modalias'):
+            d['Modalias'] = dbus.String(i['modalias'])
+        out = {IF_DEVICE: d}
+        if self.is_audio():
+            a = self.audio
+            out[IF_AUDIO] = {
+                'Active': dbus.Boolean(bool(a and a.running)),
+                'Dsp': dbus.String(a.dsp if a else ''),
+                'Profile': dbus.String(a.profile if a else self.profiles()[0]),
+                'Profiles': dbus.Array(self.profiles(), signature='s'),
+                'FormFactor': dbus.String(form_factor_of(i.get('class'))),
+            }
+        return out
+
+    def set_prop(self, iface, name, value):
+        if iface == IF_DEVICE and name == 'Trusted':
+            self.info['trusted'] = bool(value)
+        elif iface == IF_DEVICE and name == 'Blocked':
+            self.info['blocked'] = bool(value)
+            if value:
+                self.core.disconnect(self)
+        elif iface == IF_DEVICE and name == 'Alias':
+            self.info['alias'] = str(value) or None
+            self.changed(IF_DEVICE, 'Alias')
+            if self.is_audio():
+                self.changed(IF_AUDIO, 'Active')   # let helper refresh description
+        elif iface == IF_DEVICE and name == 'WakeAllowed':
+            return
+        else:
+            return super().set_prop(iface, name, value)
+        self.core.keep(self)
+        self.core.save()
+        self.changed(IF_DEVICE, name)
+
+    @dbus.service.method(IF_DEVICE, async_callbacks=('ok', 'err'))
+    def Connect(self, ok, err):
+        self.core.connect(self, ok, err)
+
+    @dbus.service.method(IF_DEVICE, async_callbacks=('ok', 'err'))
+    def Disconnect(self, ok, err):
+        self.core.disconnect(self, ok)
+
+    @dbus.service.method(IF_DEVICE, in_signature='s', async_callbacks=('ok', 'err'))
+    def ConnectProfile(self, uuid, ok, err):
+        self.core.connect(self, ok, err)
+
+    @dbus.service.method(IF_DEVICE, in_signature='s')
+    def DisconnectProfile(self, uuid):
+        self.core.stop_audio(self)
+
+    @dbus.service.method(IF_DEVICE, async_callbacks=('ok', 'err'), sender_keyword='sender')
+    def Pair(self, ok, err, sender=None):
+        self.core.pair(self, sender, ok, err)
+
+    @dbus.service.method(IF_DEVICE)
+    def CancelPairing(self):
+        self.core.cancel_pairing(self)
+
+    @dbus.service.method(IF_AUDIO, in_signature='s')
+    def SetProfile(self, profile):
+        self.core.set_profile(self, str(profile))
+
+
+# ---------------------------------------------------------------- audio
+
+class AudioInstance:
+    """One virtual_oss process: /dev/dsp.<alias> <-> /dev/bluetooth/<alias>."""
+
+    def __init__(self, core, dev, alias, profile):
+        self.core, self.dev, self.alias, self.profile = core, dev, alias, profile
+        self.dsp = '/dev/dsp.' + alias
+        self.ctl = '/dev/vdsp.%s.ctl' % alias
+        self.proc = None
+        self.running = False
+        self.stopping = False
+        self.restarts = 0
+
+    def backend_args(self, profile):
+        if profile == 'hfp':
+            return ['-f', '/dev/bluetooth/hfp-' + self.alias]
+        return ['-R', '/dev/null', '-P', '/dev/bluetooth/' + self.alias]
+
+    def start(self):
+        args = [VOSS, '-S', '-C', '2', '-c', '2', '-r', '48000', '-b', '16',
+                '-s', '20ms', '-i', '8'] + self.backend_args(self.profile) + \
+               ['-d', 'dsp.' + self.alias, '-t', 'vdsp.%s.ctl' % self.alias]
+        log('audio %s: %s' % (self.dev.addr, ' '.join(args)))
+        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, self.proc.pid, self._exited)
+        GLib.timeout_add(700, self._check_up)
+
+    def _check_up(self):
+        if self.proc and self.proc.poll() is None and os.path.exists(self.dsp):
+            self.running = True
+            self.restarts = 0
+            self.dev.changed(IF_AUDIO, 'Active', 'Dsp', 'Profile')
+            return False
+        return self.proc is not None and self.proc.poll() is None   # keep polling
+
+    def _exited(self, pid, status):
+        err = b''
+        try:
+            err = self.proc.stderr.read() if self.proc and self.proc.stderr else b''
+        except Exception:
+            pass
+        log('audio %s: virtual_oss exited (%d) %s' % (self.dev.addr, status, err.decode(errors='replace').strip()[:300]))
+        self.proc = None
+        was = self.running
+        self.running = False
+        if was:
+            self.dev.changed(IF_AUDIO, 'Active')
+        if not self.stopping and self.dev.connected and self.restarts < 3:
+            self.restarts += 1
+            GLib.timeout_add_seconds(3, lambda: (self.start() if not self.stopping and self.proc is None and self.dev.connected else None) and False)
+        elif not self.stopping:
+            self.core.audio_gone(self.dev)
+
+    def stop(self):
+        self.stopping = True
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+        self.running = False
+
+    def switch(self, profile):
+        if self.proc and self.proc.poll() is None:
+            rc, out = run(VOSS_CMD, self.ctl, *self.backend_args(profile))
+            if rc != 0:
+                raise BluezError('Failed', 'virtual_oss_cmd failed: ' + out)
+        self.profile = profile
+        self.dev.changed(IF_AUDIO, 'Profile')
+
+
+# ---------------------------------------------------------------- core
+
+class Core:
+    def __init__(self, bus):
+        self.bus = bus
+        self.state = self.load()
+        self.root = Root(bus, self)
+        self.manager = BluezManager(bus, self)
+        self.adapter = None
+        self.devices = {}             # addr -> Device
+        self.hci = None
+        self.address = '00:00:00:00:00:00'
+        self.local_name = 'FreeBSD'
+        self.local_class = 0
+        self.discoverable = False
+        self.disc_timer = None
+        self.discovering = False
+        self.disc_clients = {}        # sender -> watch
+        self.name_queue = []
+        self.name_busy = None
+        self.inquiry_running = False
+        self.agents = {}              # sender -> (path, cap, watch)
+        self.default = None           # sender
+        self.pending_connect = {}     # addr -> [(ok, err)]
+        self.pending_disconnect = {}  # addr -> [ok]
+        self.connect_tries = {}       # addr -> page attempts so far
+        self.connect_timers = {}      # addr -> GLib source id
+        self.pairing = None           # dict
+        self.handles = {}             # handle -> addr
+        self.powered = self.state.get('powered', True)
+        for addr, info in self.state['devices'].items():
+            self._export(addr, info, announce=False)
+        GLib.timeout_add_seconds(30, self.gc)
+        self.try_attach()
+
+    # -- persistence
+    def load(self):
+        try:
+            with open(STATE_FILE) as f:
+                st = json.load(f)
+        except FileNotFoundError:
+            st = {'devices': {}, 'powered': True}
+            self.import_hcsecd(st)
+        except Exception as e:
+            log('cannot read %s: %r' % (STATE_FILE, e), syslog.LOG_ERR)
+            st = {'devices': {}, 'powered': True}
+        st.setdefault('devices', {})
+        return st
+
+    def import_hcsecd(self, st):
+        names, pins = {}, {}
+        try:
+            conf = open(HCSECD_CONF).read()
+            for m in re.finditer(r'device\s*\{(.*?)\}', conf, re.S):
+                body = m.group(1)
+                a = re.search(r'bdaddr\s+([0-9a-fA-F:]{17})', body)
+                if not a:
+                    continue
+                a = a.group(1).lower()
+                n = re.search(r'name\s+"([^"]*)"', body)
+                p = re.search(r'pin\s+"([^"]*)"', body)
+                if n:
+                    names[a] = n.group(1)
+                if p:
+                    pins[a] = p.group(1)
+        except OSError:
+            pass
+        try:
+            for line in open(HCSECD_KEYS):
+                f = line.split()
+                if len(f) >= 2 and f[0].lower() not in DUMMY_ADDRS:
+                    a = f[0].lower()
+                    st['devices'][a] = {'name': names.get(a), 'key': f[1].lower(),
+                                        'pin': pins.get(a), 'trusted': True}
+                    log('imported pairing of %s from hcsecd' % a)
+        except OSError:
+            pass
+
+    def save(self):
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        tmp = STATE_FILE + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(self.state, f, indent=1, sort_keys=True)
+        os.rename(tmp, STATE_FILE)
+
+    def keep(self, dev):
+        """Make a device persistent (paired/trusted/named by the user)."""
+        self.state['devices'][dev.addr] = dev.info
+
+    # -- objects
+    def managed(self):
+        objs = [self.manager]
+        if self.adapter:
+            objs.append(self.adapter)
+            objs += list(self.devices.values())
+        return objs
+
+    def _export(self, addr, info, announce=True):
+        dev = Device(self.bus, self, addr, info)
+        self.devices[addr] = dev
+        if announce and self.adapter:
+            self.root.added(dev)
+        return dev
+
+    def device(self, addr, create=True):
+        dev = self.devices.get(addr)
+        if dev is None and create:
+            dev = self._export(addr, {})
+        return dev
+
+    def drop_device(self, dev):
+        self.stop_audio(dev)
+        if self.adapter:
+            self.root.removed(dev)
+        dev.remove_from_connection()
+        self.devices.pop(dev.addr, None)
+        self.state['devices'].pop(dev.addr, None)
+
+    def gc(self):
+        now = time.time()
+        if not self.discovering:
+            for dev in list(self.devices.values()):
+                if dev.addr in self.state['devices'] or dev.connected or self.pairing and self.pairing['dev'] is dev:
+                    if dev.rssi is not None and now - dev.last_seen > 60:
+                        dev.rssi = None
+                        dev.changed(IF_DEVICE, 'RSSI')
+                    continue
+                if now - dev.last_seen > 180:
+                    self.drop_device(dev)
+        return True
+
+    # -- adapter attach/detach
+    def try_attach(self):
+        if self.hci:
+            return False
+        rc, out = hccontrol('read_bd_addr')
+        m = re.search(r'BD_ADDR:\s*([0-9a-fA-F:]{17})', out)
+        if rc != 0 or not m:
+            GLib.timeout_add_seconds(3, self.try_attach)
+            return False
+        try:
+            self.hci = HCI(NODE, self.on_event, self.on_hci_error)
+        except OSError as e:
+            log('cannot open HCI socket: %r' % e, syslog.LOG_ERR)
+            GLib.timeout_add_seconds(3, self.try_attach)
+            return False
+        self.address = m.group(1).upper()
+        rc, out = hccontrol('read_local_name')
+        m = re.search(r'Local name:\s*(.*)', out)
+        self.local_name = m.group(1).strip() if m else 'FreeBSD'
+        rc, out = hccontrol('read_class_of_device')
+        m = re.search(r'Class:\s*([0-9a-fA-F:]+)', out)
+        if m:
+            self.local_class = int(m.group(1).replace(':', ''), 16)
+        self.hci.cmd(*OP_WRITE_INQ_MODE, b'\x02')
+        # 6.4 s instead of the default 5.12 s (3 tries stay under the 25 s D-Bus timeout): headsets busy with another host
+        # or in a slow page-scan mode often miss the first train.
+        self.hci.cmd(*OP_WRITE_PAGE_TIMEOUT, struct.pack('<H', 0x2800))
+        if self.state.get('alias') and self.state['alias'] != self.local_name:
+            hccontrol('change_local_name', self.state['alias'])
+            self.local_name = self.state['alias']
+        self.powered = self.state.get('powered', True)
+        self.discoverable = False
+        self.apply_scan()
+        self.sync_connections()
+        self.adapter = Adapter(self.bus, self)
+        self.root.added(self.adapter)
+        for dev in self.devices.values():
+            self.root.added(dev)
+        log('adapter %s (%s) attached' % (self.address, self.local_name))
+        return False
+
+    def on_hci_error(self, e):
+        log('HCI socket error: %r — adapter gone' % (e,), syslog.LOG_WARNING)
+        try:
+            self.hci.close()
+        except Exception:
+            pass
+        self.hci = None
+        for dev in self.devices.values():
+            self.stop_audio(dev)
+            dev.handle = None
+            dev.rssi = None
+            if self.adapter:
+                self.root.removed(dev)
+        self.handles.clear()
+        self.discovering = False
+        self.disc_clients.clear()
+        if self.adapter:
+            self.root.removed(self.adapter)
+            self.adapter.remove_from_connection()
+            self.adapter = None
+        GLib.timeout_add_seconds(3, self.try_attach)
+        return False
+
+    def sync_connections(self):
+        rc, out = hccontrol('read_connection_list')
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) >= 3 and re.match(r'^[0-9a-f:]{17}$', f[0], re.I) and f[2] == 'ACL':
+                addr, h = f[0].lower(), int(f[1])
+                dev = self.device(addr)
+                dev.handle = h
+                self.handles[h] = addr
+                log('existing connection %s handle %d' % (addr, h))
+                if dev.paired and self.powered:
+                    if dev.info.get('uuids'):
+                        GLib.timeout_add_seconds(2, lambda d=dev: self.auto_audio(d) and False)
+                    else:
+                        self.resolve_services(dev, then_audio=True)
+
+    def adopt_connections(self):
+        """After 'connection already exists': complete waiters from the live list."""
+        rc, out = hccontrol('read_connection_list')
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) >= 6 and f[2] == 'ACL' and f[-1] == 'OPEN':
+                addr, h = f[0].lower(), int(f[1])
+                dev = self.devices.get(addr)
+                if dev and not dev.connected:
+                    self.on_connected(dev, h)
+        return False
+
+    def apply_scan(self):
+        mode = 0
+        if self.powered:
+            mode = 3 if self.discoverable else 2
+        hccontrol('write_scan_enable', str(mode))
+
+    # -- adapter properties
+    def set_powered(self, on):
+        if on == self.powered:
+            return
+        self.powered = on
+        self.state['powered'] = on
+        self.save()
+        if not on:
+            self.discoverable = False
+            for s in list(self.disc_clients):
+                self.stop_discovery(s)
+            for dev in self.devices.values():
+                if dev.connected:
+                    self.disconnect(dev)
+        self.apply_scan()
+        self.adapter.changed(IF_ADAPTER, 'Powered', 'PowerState', 'Discoverable')
+
+    def set_discoverable(self, on):
+        if not self.powered and on:
+            raise BluezError('NotReady', 'Adapter is powered off')
+        self.discoverable = on
+        if self.disc_timer:
+            GLib.source_remove(self.disc_timer)
+            self.disc_timer = None
+        t = self.state.get('discoverable_timeout', 180)
+        if on and t:
+            self.disc_timer = GLib.timeout_add_seconds(t, self._disc_timeout)
+        self.apply_scan()
+        self.adapter.changed(IF_ADAPTER, 'Discoverable')
+
+    def _disc_timeout(self):
+        self.disc_timer = None
+        self.set_discoverable(False)
+        return False
+
+    def set_alias(self, name):
+        name = name or 'FreeBSD'
+        hccontrol('change_local_name', name)
+        self.local_name = name
+        self.state['alias'] = name
+        self.save()
+        self.adapter.changed(IF_ADAPTER, 'Alias', 'Name')
+
+    # -- agents
+    def register_agent(self, sender, path, cap):
+        if sender in self.agents:
+            raise BluezError('AlreadyExists')
+        w = self.bus.watch_name_owner(sender, lambda owner, s=sender: owner or self._agent_gone(s))
+        self.agents[sender] = (path, cap, w)
+        dbg('agent %s %s %s' % (sender, path, cap))
+
+    def unregister_agent(self, sender, path):
+        a = self.agents.pop(sender, None)
+        if not a:
+            raise BluezError('DoesNotExist')
+        a[2].cancel()
+        if self.default == sender:
+            self.default = None
+
+    def default_agent(self, sender, path):
+        if sender not in self.agents:
+            raise BluezError('DoesNotExist')
+        self.default = sender
+
+    def _agent_gone(self, sender):
+        a = self.agents.pop(sender, None)
+        if a:
+            a[2].cancel()
+        if self.default == sender:
+            self.default = None
+        if self.default is None and self.agents:
+            self.default = next(iter(self.agents))
+
+    def agent_for(self, sender=None):
+        s = sender if sender in self.agents else self.default
+        if s and s in self.agents:
+            return s, self.agents[s][0]
+        return None, None
+
+    def agent_call(self, sender, method, sig, args, ok, err, timeout=60):
+        s, path = self.agent_for(sender)
+        if not s:
+            err(None)
+            return False
+        self.bus.call_async(s, path, IF_AGENT, method, sig, args, ok, err, timeout=timeout)
+        return True
+
+    # -- discovery
+    def start_discovery(self, sender):
+        if not self.powered:
+            raise BluezError('NotReady')
+        if sender in self.disc_clients:
+            raise BluezError('InProgress', 'Already discovering')
+        self.disc_clients[sender] = self.bus.watch_name_owner(
+            sender, lambda owner, s=sender: owner or self._disc_client_gone(s))
+        if not self.discovering:
+            self.discovering = True
+            self.adapter.changed(IF_ADAPTER, 'Discovering')
+            self.inquiry()
+
+    def _disc_client_gone(self, sender):
+        if sender in self.disc_clients:
+            self.stop_discovery(sender)
+
+    def stop_discovery(self, sender):
+        w = self.disc_clients.pop(sender, None)
+        if w is None:
+            raise BluezError('Failed', 'No discovery started')
+        w.cancel()
+        if not self.disc_clients and self.discovering:
+            self.discovering = False
+            if self.inquiry_running:
+                self.hci.cmd(*OP_INQUIRY_CANCEL)
+                self.inquiry_running = False
+            self.adapter.changed(IF_ADAPTER, 'Discovering')
+
+    def inquiry(self):
+        if not self.discovering or not self.hci:
+            return False
+        if self.name_busy or self.name_queue:
+            self.next_name()
+            return False
+        self.inquiry_running = True
+        self.hci.cmd(*OP_INQUIRY, b'\x33\x8b\x9e' + bytes([4, 0]))   # GIAC, 5.12 s
+        return False
+
+    def found(self, addr, cls=None, rssi=None, name=None):
+        dev = self.device(addr)
+        dev.last_seen = time.time()
+        ch = []
+        if cls and dev.info.get('class') != cls:
+            dev.info['class'] = cls
+            ch += ['Class', 'Icon']
+        if rssi is not None and rssi != dev.rssi:
+            dev.rssi = rssi
+            ch.append('RSSI')
+        if name and dev.info.get('name') != name:
+            dev.info['name'] = name
+            ch += ['Name', 'Alias']
+        if ch:
+            dev.changed(IF_DEVICE, *ch)
+            if dev.addr in self.state['devices']:
+                self.save()
+        if not dev.info.get('name') and addr not in self.name_queue and self.name_busy != addr:
+            self.name_queue.append(addr)
+
+    def next_name(self):
+        if self.name_busy or not self.name_queue or not self.hci:
+            return
+        addr = self.name_queue.pop(0)
+        self.name_busy = addr
+        self.hci.cmd(*OP_NAME_REQ, addr_to_bytes(addr) + b'\x01\x00\x00\x00')
+        GLib.timeout_add_seconds(12, lambda a=addr: self._name_done(a) and False)
+
+    def _name_done(self, addr, name=None):
+        if self.name_busy != addr:
+            return
+        self.name_busy = None
+        if name:
+            self.found(addr, name=name)
+        if self.name_queue:
+            self.next_name()
+        elif self.discovering and not self.inquiry_running:
+            GLib.timeout_add(300, self.inquiry)
+
+    @staticmethod
+    def eir_name(eir):
+        i, short = 0, None
+        while i < len(eir) and eir[i]:
+            ln, t = eir[i], eir[i + 1]
+            v = eir[i + 2:i + 1 + ln]
+            if t == 0x09:
+                return v.decode('utf-8', 'replace')
+            if t == 0x08:
+                short = v.decode('utf-8', 'replace')
+            i += ln + 1
+        return short
+
+    # -- connections
+    def connect(self, dev, ok, err):
+        if not self.powered or not self.hci:
+            return err(BluezError('NotReady', 'Adapter is not powered'))
+        if dev.info.get('blocked'):
+            return err(BluezError('Failed', 'Device is blocked'))
+        if dev.connected:
+            if dev.is_audio() and not dev.audio:
+                self.start_audio(dev)
+            return ok()
+        lst = self.pending_connect.setdefault(dev.addr, [])
+        lst.append((ok, err))
+        if len(lst) == 1:
+            self.create_connection(dev)
+
+    def create_connection(self, dev):
+        if self.inquiry_running:
+            self.hci.cmd(*OP_INQUIRY_CANCEL)
+            self.inquiry_running = False
+        self.connect_tries[dev.addr] = self.connect_tries.get(dev.addr, 0) + 1
+        self.hci.cmd(*OP_CREATE_CON, addr_to_bytes(dev.addr) +
+                     struct.pack('<HBBHB', 0xcc18, 1, 0, 0, 1))
+        t = self.connect_timers.pop(dev.addr, None)
+        if t:
+            GLib.source_remove(t)
+        self.connect_timers[dev.addr] = GLib.timeout_add_seconds(
+            20, lambda a=dev.addr: self._connect_timeout(a) and False)
+
+    def _connect_timeout(self, addr):
+        self.connect_timers.pop(addr, None)
+        self.fail_connect(addr, BluezError('Failed', 'Page timeout'))
+
+    def wants_connection(self, addr):
+        return bool(self.pending_connect.get(addr)) or bool(
+            self.pairing and self.pairing['dev'].addr == addr and not self.pairing.get('handle'))
+
+    def retry_connect(self, addr, status):
+        """Page timeout / busy remote: try again a couple of times."""
+        dev = self.devices.get(addr)
+        if (status in (0x04, 0x08, 0x0d, 0x22) and dev and self.hci and self.powered
+                and self.wants_connection(addr) and self.connect_tries.get(addr, 0) < 3):
+            log('connect %s: HCI status 0x%02x, retrying (%d)' % (addr, status, self.connect_tries[addr]))
+            GLib.timeout_add(700, lambda: (self.create_connection(dev)
+                                           if self.wants_connection(addr) and not dev.connected else None) and False)
+            return True
+        return False
+
+    def connect_done(self, addr):
+        self.connect_tries.pop(addr, None)
+        t = self.connect_timers.pop(addr, None)
+        if t:
+            GLib.source_remove(t)
+
+    def fail_connect(self, addr, e):
+        self.connect_done(addr)
+        for ok, err in self.pending_connect.pop(addr, []):
+            err(e)
+        if self.pairing and self.pairing['dev'].addr == addr and not self.pairing.get('handle'):
+            self.finish_pairing(BluezError('ConnectionAttemptFailed', str(e)))
+
+    def disconnect(self, dev, ok=None):
+        self.stop_audio(dev)
+        if not dev.connected:
+            return ok and ok()
+        if ok:
+            self.pending_disconnect.setdefault(dev.addr, []).append(ok)
+            GLib.timeout_add_seconds(5, lambda a=dev.addr: [f() for f in self.pending_disconnect.pop(a, [])] and False)
+        self.hci.cmd(*OP_DISCONNECT, struct.pack('<HB', dev.handle, 0x13))
+
+    def on_connected(self, dev, handle):
+        if dev.grace:
+            GLib.source_remove(dev.grace)
+            dev.grace = None
+        dev.handle = handle
+        self.handles[handle] = dev.addr
+        dev.last_seen = time.time()
+        self.connect_done(dev.addr)
+        log('connected %s (%s) handle %d' % (dev.addr, dev.display_name(), handle))
+        dev.changed(IF_DEVICE, 'Connected', 'ServicesResolved')
+        if not self.powered or dev.info.get('blocked'):
+            self.hci.cmd(*OP_DISCONNECT, struct.pack('<HB', handle, 0x13))
+            return
+        if self.pairing and self.pairing['dev'] is dev and not self.pairing.get('handle'):
+            self.pairing['handle'] = handle
+            self.hci.cmd(*OP_AUTH_REQ, struct.pack('<H', handle))
+        explicit = self.pending_connect.pop(dev.addr, [])
+        if explicit or dev.paired:
+            if not dev.info.get('uuids'):
+                self.resolve_services(dev, then_audio=True)
+            elif dev.is_audio():
+                GLib.timeout_add_seconds(1, lambda: self.auto_audio(dev) and False)
+        for ok, err in explicit:
+            ok()
+
+    def on_disconnected(self, handle, reason):
+        addr = self.handles.pop(handle, None)
+        if not addr:
+            return
+        dev = self.devices.get(addr)
+        if not dev:
+            return
+        log('disconnected %s reason 0x%02x' % (addr, reason))
+        dev.handle = None
+        if dev.audio and self.powered and not dev.info.get('blocked') and reason != 0x16:
+            # Many headsets drop the ACL when the A2DP stream closes (profile
+            # switch) and reconnect a moment later; virtual_oss reconnects by
+            # itself.  Keep the audio instance and hide the blip for a while.
+            dev.grace = GLib.timeout_add_seconds(6, self._grace_over, dev)
+        else:
+            self.stop_audio(dev)
+            dev.changed(IF_DEVICE, 'Connected', 'ServicesResolved')
+        for f in self.pending_disconnect.pop(addr, []):
+            f()
+        if self.pairing and self.pairing['dev'] is dev:
+            self.finish_pairing(BluezError('AuthenticationFailed', 'Disconnected'))
+
+    def _grace_over(self, dev):
+        dev.grace = None
+        if not dev.connected:
+            log('%s did not come back, stopping audio' % dev.addr)
+            self.stop_audio(dev)
+            dev.changed(IF_DEVICE, 'Connected', 'ServicesResolved')
+        return False
+
+    def resolve_services(self, dev, then_audio=False):
+        if dev.sdp_busy:
+            return
+        dev.sdp_busy = True
+
+        def work():
+            try:
+                res = sdp_query(dev.addr)
+            except Exception as e:
+                res = e
+            GLib.idle_add(done, res)
+
+        def done(res):
+            dev.sdp_busy = False
+            if isinstance(res, Exception):
+                log('SDP %s failed: %r' % (dev.addr, res), syslog.LOG_WARNING)
+                return False
+            uuids, modalias = res
+            was_audio = dev.is_audio()
+            dev.info['uuids'] = uuids
+            if modalias:
+                dev.info['modalias'] = modalias
+            if dev.addr in self.state['devices']:
+                self.save()
+            dev.changed(IF_DEVICE, 'UUIDs', 'ServicesResolved', 'Modalias')
+            if dev.is_audio() and not was_audio:
+                self.root.added(dev, only=[IF_AUDIO])
+            log('SDP %s: %s' % (dev.addr, ' '.join(u[4:8] for u in uuids)))
+            if then_audio and dev.connected:
+                self.auto_audio(dev)
+            return False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # -- audio
+    def alias_of(self, dev):
+        """Short name in /etc/bluetooth/hosts (virtual_oss device names are limited)."""
+        hosts = {}
+        try:
+            for line in open(HOSTS):
+                f = line.split('#')[0].split()
+                if len(f) >= 2:
+                    hosts[f[0].lower()] = f[1]
+        except OSError:
+            pass
+        if dev.addr in hosts:
+            return hosts[dev.addr]
+        h = dev.addr.replace(':', '')
+        taken = set(hosts.values())
+        for n in (4, 6, 8, 12):
+            alias = 'bt' + h[-n:]
+            if alias not in taken:
+                break
+        with open(HOSTS, 'a') as f:
+            f.write('%s\t%s\n' % (dev.addr, alias))
+        return alias
+
+    def auto_audio(self, dev):
+        if dev.connected and dev.is_audio() and dev.paired and not dev.audio and self.powered:
+            self.start_audio(dev)
+
+    def start_audio(self, dev):
+        if dev.audio:
+            return
+        prof = 'a2dp'
+        if prof not in dev.profiles():
+            prof = dev.profiles()[0]
+        try:
+            dev.audio = AudioInstance(self, dev, self.alias_of(dev), prof)
+            dev.audio.start()
+        except Exception as e:
+            log('cannot start audio for %s: %r' % (dev.addr, e), syslog.LOG_ERR)
+            dev.audio = None
+        dev.changed(IF_AUDIO, 'Dsp', 'Profile', 'Active')
+
+    def stop_audio(self, dev):
+        a = dev.audio
+        if a:
+            dev.audio = None
+            a.stop()
+            dev.changed(IF_AUDIO, 'Active', 'Dsp')
+
+    def audio_gone(self, dev):
+        if dev.audio and not dev.audio.running:
+            dev.audio = None
+            dev.changed(IF_AUDIO, 'Active', 'Dsp')
+
+    def set_profile(self, dev, profile):
+        if profile not in dev.profiles():
+            raise BluezError('NotSupported', 'Profile %s not supported by device' % profile)
+        if dev.audio:
+            dev.audio.switch(profile)
+        log('audio %s: profile %s' % (dev.addr, profile))
+
+    # -- pairing
+    def pair(self, dev, sender, ok, err):
+        if not self.powered or not self.hci:
+            return err(BluezError('NotReady'))
+        if dev.paired:
+            return err(BluezError('AlreadyExists', 'Already paired'))
+        if self.pairing:
+            return err(BluezError('InProgress', 'Pairing in progress'))
+        self.pairing = {'dev': dev, 'sender': sender, 'ok': ok, 'err': err, 'handle': None}
+        self.pairing['timer'] = GLib.timeout_add_seconds(
+            70, lambda: self.finish_pairing(BluezError('AuthenticationTimeout')) and False)
+        log('pairing %s' % dev.addr)
+        if dev.connected:
+            self.pairing['handle'] = dev.handle
+            self.hci.cmd(*OP_AUTH_REQ, struct.pack('<H', dev.handle))
+        else:
+            self.pairing['created'] = True
+            self.create_connection(dev)
+
+    def finish_pairing(self, error=None):
+        p, self.pairing = self.pairing, None
+        if not p:
+            return
+        GLib.source_remove(p['timer'])
+        dev = p['dev']
+        if error:
+            log('pairing %s failed: %s' % (dev.addr, error.get_dbus_name()))
+            p['err'](error)
+            s, path = self.agent_for(p['sender'])
+            if s:
+                self.bus.call_async(s, path, IF_AGENT, 'Cancel', '', [], None, lambda e: None)
+            if p.get('created') and dev.connected:
+                self.disconnect(dev)
+        else:
+            log('paired %s' % dev.addr)
+            p['ok']()
+            self.resolve_services(dev, then_audio=True)
+
+    def cancel_pairing(self, dev):
+        if self.pairing and self.pairing['dev'] is dev:
+            if self.pairing.get('pin_wait'):
+                self.hci.cmd(*OP_PIN_NEG, addr_to_bytes(dev.addr))
+            self.finish_pairing(BluezError('AuthenticationCanceled'))
+
+    def on_pin_request(self, addr):
+        dev = self.device(addr)
+        if NO_SECURITY:
+            return
+        if dev.info.get('blocked') or (not self.state.get('pairable', True) and not self.pairing):
+            self.hci.cmd(*OP_PIN_NEG, addr_to_bytes(addr))
+            return
+        mine = self.pairing and self.pairing['dev'] is dev
+        sender = self.pairing['sender'] if mine else None
+        if mine:
+            self.pairing['pin_wait'] = True
+
+        def reply(pin):
+            if mine and self.pairing:
+                self.pairing['pin_wait'] = False
+            pin = str(pin).encode()[:16]
+            dev.info['pin'] = pin.decode()
+            self.hci.cmd(*OP_PIN_REPLY, addr_to_bytes(addr) + bytes([len(pin)]) + pin.ljust(16, b'\0'))
+
+        def fail(e):
+            if mine and self.pairing:
+                self.pairing['pin_wait'] = False
+            if dev.info.get('pin') and not mine:
+                return reply(dev.info['pin'])
+            self.hci.cmd(*OP_PIN_NEG, addr_to_bytes(addr))
+            if mine:
+                self.finish_pairing(BluezError('AuthenticationRejected'))
+
+        log('PIN code request from %s' % addr)
+        if not self.agent_call(sender, 'RequestPinCode', 'o', [dbus.ObjectPath(dev.path)],
+                               reply, fail):
+            fail(None)
+
+    def on_link_key_request(self, addr):
+        if NO_SECURITY:
+            return
+        dev = self.devices.get(addr)
+        if dev and dev.paired and not dev.info.get('blocked'):
+            self.hci.cmd(*OP_LINK_KEY_REPLY, addr_to_bytes(addr) + bytes.fromhex(dev.info['key'])[::-1])
+        else:
+            self.hci.cmd(*OP_LINK_KEY_NEG, addr_to_bytes(addr))
+
+    def on_link_key(self, addr, key, ktype):
+        if NO_SECURITY:
+            return
+        dev = self.device(addr)
+        was = dev.paired
+        dev.info['key'] = key[::-1].hex()
+        dev.info['key_type'] = ktype
+        self.keep(dev)
+        self.save()
+        log('new link key for %s (type %d)' % (addr, ktype))
+        if not was:
+            dev.changed(IF_DEVICE, 'Paired', 'Bonded')
+
+    def on_auth_complete(self, status, handle):
+        p = self.pairing
+        if p and p.get('handle') == handle:
+            if status == 0:
+                self.finish_pairing()
+            else:
+                self.finish_pairing(BluezError('AuthenticationFailed', 'HCI status 0x%02x' % status))
+
+    def remove_device(self, path):
+        dev = next((d for d in self.devices.values() if d.path == path), None)
+        if not dev:
+            raise BluezError('DoesNotExist')
+        if dev.connected:
+            self.disconnect(dev)
+        log('removing %s' % dev.addr)
+        self.drop_device(dev)
+        self.save()
+
+    # -- HCI events
+    def on_event(self, ev, p):
+        if ev == 0x0e:                       # command complete
+            op = struct.unpack('<H', p[1:3])[0]
+            status = p[3] if len(p) > 3 else 0
+            if op == opcode(OP_NAME_REQ) and status:
+                self._name_done(self.name_busy)
+            return
+        if ev == 0x0f:                       # command status
+            status, op = p[0], struct.unpack('<H', p[2:4])[0]
+            if status == 0:
+                return
+            dbg('command %04x status 0x%02x' % (op, status))
+            if op == opcode(OP_INQUIRY):
+                self.inquiry_running = False
+                if self.discovering:
+                    GLib.timeout_add_seconds(2, self.inquiry)
+            elif op == opcode(OP_CREATE_CON):
+                if status == 0x0b:      # ACL already exists / being set up by the remote
+                    GLib.timeout_add_seconds(3, self.adopt_connections)
+                    return
+                for addr in list(self.pending_connect):
+                    self.fail_connect(addr, BluezError('Failed', 'HCI status 0x%02x' % status))
+                if self.pairing and not self.pairing.get('handle'):
+                    self.finish_pairing(BluezError('ConnectionAttemptFailed'))
+            elif op == opcode(OP_NAME_REQ):
+                self._name_done(self.name_busy)
+            elif op == opcode(OP_AUTH_REQ) and self.pairing:
+                self.finish_pairing(BluezError('AuthenticationFailed', 'HCI status 0x%02x' % status))
+            return
+        if ev in (0x13, 0x08, 0x1b, 0x14, 0x1d):   # pkts completed, encryption, max slots, mode, pkt type
+            return
+        dbg('HCI event %02x %s' % (ev, p.hex()))
+        if ev == 0x01:                       # inquiry complete
+            self.inquiry_running = False
+            if self.discovering:
+                if self.name_queue:
+                    self.next_name()
+                else:
+                    GLib.timeout_add(300, self.inquiry)
+        elif ev == 0x02:                     # inquiry result
+            for k in range(p[0]):
+                r = p[1 + 14 * k:15 + 14 * k]
+                self.found(bytes_to_addr(r[0:6]), int.from_bytes(r[9:12], 'little'))
+        elif ev == 0x22:                     # inquiry result with RSSI
+            for k in range(p[0]):
+                r = p[1 + 14 * k:15 + 14 * k]
+                self.found(bytes_to_addr(r[0:6]), int.from_bytes(r[8:11], 'little'),
+                           struct.unpack('b', r[13:14])[0])
+        elif ev == 0x2f:                     # extended inquiry result
+            r = p[1:]
+            self.found(bytes_to_addr(r[0:6]), int.from_bytes(r[8:11], 'little'),
+                       struct.unpack('b', r[13:14])[0], self.eir_name(r[14:]))
+        elif ev == 0x03:                     # connection complete
+            status, handle = p[0], struct.unpack('<H', p[1:3])[0]
+            addr, link = bytes_to_addr(p[3:9]), p[9]
+            if link != 1:
+                return
+            if status:
+                if not self.retry_connect(addr, status):
+                    self.fail_connect(addr, BluezError('Failed', 'Connection failed, HCI status 0x%02x' % status))
+            else:
+                # Incoming ACL links (the headset connecting to us) start out
+                # with DM1 only on this controller -> ~60% of A2DP bitrate,
+                # audible as stutter.  Allow DM/DH 1/3/5 + EDR explicitly.
+                self.hci.cmd(*OP_CHANGE_PTYPE, struct.pack('<HH', handle, 0xcc18))
+                # The change sent right at connection complete does not stick
+                # on the G435 (stays ~20 KB/s -> periodic A2DP dropouts); repeat
+                # it once the link has settled.  2026-12-12
+                for delay in (3, 8):
+                    GLib.timeout_add_seconds(delay, lambda h=handle: (
+                        self.hci.cmd(*OP_CHANGE_PTYPE, struct.pack('<HH', h, 0xcc18)), False)[1])
+                self.on_connected(self.device(addr), handle)
+        elif ev == 0x04:                     # connection request
+            addr = bytes_to_addr(p[0:6])
+            cls = int.from_bytes(p[6:9], 'little')
+            dev = self.device(addr)
+            if cls and not dev.info.get('class'):
+                dev.info['class'] = cls
+                dev.changed(IF_DEVICE, 'Class', 'Icon')
+        elif ev == 0x05:                     # disconnection complete
+            if p[0] == 0:
+                self.on_disconnected(struct.unpack('<H', p[1:3])[0], p[3])
+        elif ev == 0x06:
+            self.on_auth_complete(p[0], struct.unpack('<H', p[1:3])[0])
+        elif ev == 0x07:                     # remote name
+            addr = bytes_to_addr(p[1:7])
+            name = p[7:].split(b'\0')[0].decode('utf-8', 'replace') if p[0] == 0 else None
+            if self.name_busy == addr:
+                self._name_done(addr, name)
+            elif name:
+                self.found(addr, name=name)
+        elif ev == 0x16:
+            self.on_pin_request(bytes_to_addr(p[0:6]))
+        elif ev == 0x17:
+            self.on_link_key_request(bytes_to_addr(p[0:6]))
+        elif ev == 0x18:
+            self.on_link_key(bytes_to_addr(p[0:6]), p[6:22], p[22] if len(p) > 22 else 0)
+
+    def shutdown(self):
+        for dev in self.devices.values():
+            self.stop_audio(dev)
+
+
+def main():
+    syslog.openlog('bluezd', syslog.LOG_PID, syslog.LOG_DAEMON)
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus() if USE_SESSION else dbus.SystemBus()
+    core = Core(bus)
+    name = dbus.service.BusName('org.bluez', bus, do_not_queue=True)
+    loop = GLib.MainLoop()
+
+    def quit(*a):
+        core.shutdown()
+        loop.quit()
+    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, quit)
+    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, quit)
+    log('started')
+    loop.run()
+    log('stopped')
+    del name
+
+
+if __name__ == '__main__':
+    main()

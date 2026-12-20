@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bluetooth audio (bluezd)
+Comment=Separate PulseAudio device for every connected Bluetooth headset/speaker
+Exec=/usr/local/bin/bluez-pulse
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2
+NoDisplay=true
