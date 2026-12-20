@@ -45,7 +45,7 @@ Tested on FreeBSD 15.1, KDE Plasma 6.8, Intel AX201, Logitech G435 headset.
 FreeBSD packages don't include Bluedevil, so it has to be built from source:
 
 ```sh
-git clone <this repo> && cd freebsd-bluezd
+git clone https://github.com/b3nzobash/freebsd-bluezd && cd freebsd-bluezd
 sudo sh build-kde.sh   # bluez-qt (patched) + bluedevil
 sudo sh install.sh     # bluezd + bluez-pulse + bt-audio, hcsecd -> bluezd
 ```
