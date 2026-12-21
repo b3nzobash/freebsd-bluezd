@@ -18,3 +18,14 @@
  };
  
  Rfkill::Rfkill(QObject *parent)
+@@ -187,6 +191,10 @@
+ 
+     QSocketNotifier *notifier = new QSocketNotifier(d->m_readFd, QSocketNotifier::Read, this);
+     connect(notifier, &QSocketNotifier::activated, this, &Rfkill::devReadyRead);
++#else
++    // No rfkill on this platform: treat the radio as always unblocked,
++    // otherwise Plasma shows "No Bluetooth adapters available".
++    d->m_state = Unblocked;
+ #endif
+ }
+ 

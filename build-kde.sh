@@ -25,7 +25,7 @@ build() {
 	ninja -C "$d/build" install
 }
 
-# bluez-qt: rfkill is Linux-only, skip it on FreeBSD
+# bluez-qt: rfkill is Linux-only; on FreeBSD skip it and report the radio as unblocked
 fetch_kde frameworks/$KF_SHORT bluez-qt-$KF_VER.tar.xz
 (cd bluez-qt-$KF_VER && patch -N -p0 < "$REPO/patches/bluez-qt-rfkill.patch" || true)
 build bluez-qt-$KF_VER
