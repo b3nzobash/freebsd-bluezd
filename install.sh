@@ -4,6 +4,15 @@ set -e
 REPO=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
 pkg install -y python312 py312-dbus py312-pygobject
+# pkg install can upgrade python312 without the libraries it was built
+# against (e.g. expat); then "import dbus" fails and the daemon crash-loops
+PYCHECK='import dbus, dbus.service, dbus.mainloop.glib, xml.parsers.expat; from gi.repository import GLib'
+if ! /usr/local/bin/python3.12 -I -c "$PYCHECK" 2>/dev/null; then
+	/usr/local/bin/python3.12 -I -c "$PYCHECK" 2>&1 | tail -1
+	echo "ERROR: Python modules don't load, probably a partial package upgrade."
+	echo "Run 'pkg upgrade', then run this script again."
+	exit 1
+fi
 # virtual_oss is in base since FreeBSD 15.0; only the Bluetooth backend is a package
 command -v virtual_oss >/dev/null || { echo "virtual_oss not found (needs FreeBSD 15+)"; exit 1; }
 pkg install -y virtual_oss_bluetooth || echo "WARNING: virtual_oss_bluetooth not installed, bt-audio will not work"
