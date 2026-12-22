@@ -3,7 +3,10 @@
 set -e
 REPO=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
-pkg install -y python312 py312-dbus py312-pygobject virtual_oss virtual_oss_bluetooth
+pkg install -y python312 py312-dbus py312-pygobject
+# virtual_oss is in base since FreeBSD 15.0; only the Bluetooth backend is a package
+command -v virtual_oss >/dev/null || { echo "virtual_oss not found (needs FreeBSD 15+)"; exit 1; }
+pkg install -y virtual_oss_bluetooth || echo "WARNING: virtual_oss_bluetooth not installed, bt-audio will not work"
 
 install -m 555 "$REPO/bluezd" /usr/local/libexec/bluezd
 install -m 555 "$REPO/bluez-pulse" /usr/local/bin/bluez-pulse
