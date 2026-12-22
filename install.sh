@@ -22,9 +22,19 @@ sysrc hcsecd_enable=NO bluezd_enable=YES sdpd_enable=YES
 service hcsecd onestop >/dev/null 2>&1 || true
 service sdpd onestart >/dev/null 2>&1 || true
 service bluezd start
-sleep 3
-dbus-send --system --print-reply --dest=org.bluez /org/bluez/hci0 \
-    org.freedesktop.DBus.Properties.Get string:org.bluez.Adapter1 string:Address | tail -1
+# bluezd claims org.bluez only after probing the adapter: wait for it
+has_name() {
+	dbus-send --system --print-reply --dest=org.freedesktop.DBus / \
+	    org.freedesktop.DBus.NameHasOwner string:org.bluez 2>/dev/null | grep -q 'boolean true'
+}
+i=0
+while ! has_name && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+if ! has_name; then
+	echo "WARNING: bluezd did not register org.bluez after 20s, see: grep bluezd /var/log/messages"
+elif ! dbus-send --system --print-reply --dest=org.bluez /org/bluez/hci0 \
+    org.freedesktop.DBus.Properties.Get string:org.bluez.Adapter1 string:Address 2>/dev/null | tail -1; then
+	echo "bluezd is running, but no Bluetooth adapter (hci0) yet: check ng_ubt / ubt0hci"
+fi
 echo
 echo "Done. Log out and back in to KDE, the Bluetooth icon should appear in the tray."
 echo "Log: grep bluezd /var/log/messages      Undo: sh uninstall.sh"
