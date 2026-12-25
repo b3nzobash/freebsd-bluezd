@@ -16,6 +16,12 @@ project, not polished software. Don't expect everything to be perfect.
 What it does:
 
 - scan, pair, connect, disconnect, forget, from the applet or `bt-audio`
+- pairing with a PIN or with "compare the numbers" (Simple Pairing); headsets
+  that want the usual PIN 0000 get it without a question
+- files: send to a phone, receive from it (KDE asks first), browse it
+  (`bluez-obexd`, the `org.bluez.obex` service)
+- battery level of headsets, and of Low Energy keyboards and mice
+- keyboards and mice, classic (through `bthidd`) and Bluetooth LE
 - remembers pairings itself (replaces `hcsecd`; imports `/var/db/hcsecd.keys`
   on first start)
 - audio: every connected headset gets its own `virtual_oss` instance
@@ -26,11 +32,15 @@ What it does:
   headset mode automatically, and back to music mode (A2DP) after. **Needs the
   kernel patches** from [freebsd-ax201-bluetooth](https://github.com/b3nzobash/freebsd-ax201-bluetooth).
 
-Limits: classic Bluetooth only (no Bluetooth LE), one adapter, legacy PIN
-pairing only (no "confirm the number" pairing yet). Works well with headsets
-and speakers; keyboards, mice and phones are untested.
+Files, the microphone and Bluetooth LE **need the kernel patches and programs**
+from [freebsd-ax201-bluetooth](https://github.com/b3nzobash/freebsd-ax201-bluetooth);
+they are not specific to the AX201.
 
-Tested on FreeBSD 15.1, KDE Plasma 6.8, Intel AX201, Logitech G435 headset.
+Limits: one adapter; no LE devices that keep changing their address; the PC is
+not a speaker or a hands-free for the phone. Used daily with a headset and an
+Android phone; keyboards and mice are only tested in simulation so far.
+
+Tested on FreeBSD 15.2, KDE Plasma 6.8, Intel AX201, Logitech G435 headset.
 
 ## Requirements
 
@@ -73,6 +83,33 @@ cd /usr/ports/audio/pulseaudio && make reinstall clean
 
 `pkg upgrade` will overwrite it with the stock version again.
 
+## Sound that behaves (optional PulseAudio modules)
+
+Two small modules in `pulse/`:
+
+- `module-keep-app-device`: a program that chose a device itself (Discord's
+  own input/output settings) stays on it when you change the default device in
+  KDE.
+- `module-software-volume`: software volume for OSS devices. `module-oss` turns
+  two controls of the sound card at once, both in decibels, so 50% is next to
+  silence and more than 100% is impossible.
+
+```sh
+sudo sh build-pulse-modules.sh      # needs the ports tree, or give it PulseAudio's source
+```
+
+With the second one the patch above is not needed for the volume sliders.
+
+## Tests
+
+They run on a private bus with a simulated controller, without touching the
+real system:
+
+```sh
+dbus-run-session -- python3.12 -I tests/bluezd.py bluezd
+dbus-run-session -- python3.12 -I tests/obex.py bluez-obexd
+```
+
 ## Command line
 
 ```
@@ -97,8 +134,17 @@ service bluezd stop; /usr/local/libexec/bluezd -d   # foreground, debug output
 [freebsd-nmd](https://github.com/b3nzobash/freebsd-nmd): the same idea for the network applet
 (NetworkManager).
 
-## License
+## Credits and license
 
-BSD-2-Clause (see `LICENSE`). The files in `patches/` modify bluez-qt and
-PulseAudio, which are LGPL-2.1-or-later, so those changes are under the same
-license as the code they patch.
+`bluezd`, `bluez-obexd`, `bluez-pulse`, `bt-audio` and the scripts were written
+for this project: BSD-2-Clause (see `LICENSE`). They implement the D-Bus
+interfaces of [BlueZ](http://www.bluez.org/), but contain none of its code.
+
+LGPL-2.1-or-later (`licenses/LGPL-2.1.txt`): the modules in `pulse/`, which
+are built against PulseAudio's internal headers, and the files in `patches/`,
+which modify bluez-qt (KDE) and PulseAudio.
+
+Not included, but used at run time: Bluedevil and BluezQt by the KDE
+community, and for Bluetooth LE the programs of
+[fbsd-ble](https://github.com/njohncock/fbsd-ble) (BSD-2-Clause) as built by
+freebsd-ax201-bluetooth.
