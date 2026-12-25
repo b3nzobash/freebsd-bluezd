@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.bluez.obex
+Exec=/usr/local/bin/python3.12 -I /usr/local/libexec/bluez-obexd

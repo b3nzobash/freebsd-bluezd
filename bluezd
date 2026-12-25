@@ -3,14 +3,22 @@
 # Bluetooth stack, so that KDE Bluedevil (and anything else written against
 # BlueZ 5) works unmodified.
 #
-# Scope: BR/EDR (classic) only, one adapter (ubt0hci -> /org/bluez/hci0),
-# legacy PIN pairing via org.bluez.Agent1, link keys stored by us (replaces
-# hcsecd).  Audio devices (A2DP sink / HFP) get their own virtual_oss
+# Scope: one adapter (ubt0hci -> /org/bluez/hci0).
+# Classic: PIN and Secure Simple Pairing via org.bluez.Agent1, link keys
+# stored by us (replaces hcsecd).  Keyboards and mice are handed to bthidd(8).
+# Low Energy: keyboards and mice.  Scanning is done here; pairing, encryption
+# and HID over GATT by hcsecd, bthidcontrol and bthidd of the fbsd-ble project
+# in LEDIR, which bluezd configures and runs (hcsecd with -L: LE links only).
+# Without LEDIR bluezd is classic only.
+# Battery level: from bthidd, the virtual_oss HFP backend or a short hands-free
+# connection, exported as org.bluez.Battery1.
+# Files: bluez-obexd in the user's session; we only announce it in SDP.
+# Audio devices (A2DP sink / HFP) get their own virtual_oss
 # instance (/dev/dsp.<alias>) while connected; the per-device state is
 # exported as org.freebsd.BluezAudio1 for the session helper that turns it
 # into a PulseAudio sink/source.
 
-import os, sys, json, socket, struct, subprocess, threading, time, syslog, signal, re
+import os, sys, json, select, socket, struct, subprocess, threading, time, syslog, signal, re
 import warnings
 warnings.filterwarnings('ignore', category=DeprecationWarning)
 import dbus, dbus.service, dbus.mainloop.glib
@@ -24,6 +32,16 @@ HCSECD_KEYS = '/var/db/hcsecd.keys'
 HCSECD_CONF = '/etc/bluetooth/hcsecd.conf'
 VOSS = '/usr/sbin/virtual_oss'
 VOSS_CMD = '/usr/sbin/virtual_oss_cmd'
+LEDIR = os.environ.get('BLUEZD_LEDIR', '/usr/local/libexec/bluezd-le')
+LE = os.access(LEDIR + '/hcsecd', os.X_OK)
+BTHIDD, BTHIDCONTROL, HCCONTROL = \
+    [LEDIR + '/' + p if LE else '/usr/sbin/' + p for p in ('bthidd', 'bthidcontrol', 'hccontrol')]
+LE_CONF = STATE_DIR + '/hcsecd-le.conf'
+LE_KEYS = '/var/db/hcsecd.le.keys'
+LE_PASSKEYS = '/var/run/hcsecd.pipe'
+BATTERY_FILE = '/var/run/bt-battery.%s'
+SDP_SOCKET = '/var/run/sdp'
+OPP_CHANNEL = 9                           # bluez-obexd listens there
 DEBUG = '-d' in sys.argv
 USE_SESSION = '--session' in sys.argv     # testing on a private bus
 NO_SECURITY = '--no-security' in sys.argv # testing while hcsecd still runs
@@ -35,6 +53,7 @@ IF_AGENTMGR = 'org.bluez.AgentManager1'
 IF_PROFMGR = 'org.bluez.ProfileManager1'
 IF_AGENT = 'org.bluez.Agent1'
 IF_AUDIO = 'org.freebsd.BluezAudio1'
+IF_BATTERY = 'org.bluez.Battery1'
 IF_PROPS = 'org.freedesktop.DBus.Properties'
 IF_OM = 'org.freedesktop.DBus.ObjectManager'
 
@@ -67,6 +86,11 @@ UUID_A2DP_SINK = uuid16(0x110b)
 UUID_A2DP_SRC = uuid16(0x110a)
 UUID_HSP = uuid16(0x1108)
 UUID_HFP = uuid16(0x111e)
+UUID_HID = uuid16(0x1124)
+UUID_HOGP = uuid16(0x1812)
+BTHIDD_CONF = '/etc/bluetooth/bthidd.conf'
+IO_CAPS = {'DisplayOnly': 0, 'DisplayYesNo': 1, 'KeyboardOnly': 2, 'NoInputNoOutput': 3,
+           'KeyboardDisplay': 1, '': 1}
 
 
 def addr_to_bytes(a):
@@ -90,7 +114,7 @@ def run(*args, timeout=10):
 
 
 def hccontrol(*args):
-    return run('hccontrol', '-N', '-n', NODE, *args)
+    return run(HCCONTROL, '-N', '-n', NODE, *args)
 
 
 def icon_of(cls):
@@ -133,6 +157,38 @@ def icon_of(cls):
             return 'camera-photo'
         return 'scanner' if minor & 0x10 else 'video-display'
     return None
+
+
+def le_icon_of(appearance, hid):
+    """Assigned Numbers 2.6: category in the upper 10 bits"""
+    a = appearance or 0
+    if a >> 6 == 0x0f:
+        return {1: 'input-keyboard', 3: 'input-gaming', 4: 'input-gaming',
+                5: 'input-tablet', 7: 'input-tablet'}.get(a & 0x3f, 'input-mouse')
+    return {1: 'phone', 2: 'computer', 0x25: 'audio-headset'}.get(a >> 6) or ('input-keyboard' if hid else None)
+
+
+def ad_parse(d):
+    """Advertising data -> dict (name, uuids, flags, appearance)"""
+    out, i = {'uuids': []}, 0
+    while i + 1 < len(d) and d[i]:
+        t, v = d[i + 1], d[i + 2:i + 1 + d[i]]
+        i += 1 + d[i]
+        if t == 0x01 and v:
+            out['flags'] = v[0]
+        elif t in (0x02, 0x03):
+            out['uuids'] += [uuid16(int.from_bytes(v[k:k + 2], 'little')) for k in range(0, len(v) - 1, 2)]
+        elif t in (0x06, 0x07):
+            for k in range(0, len(v) - 15, 16):
+                h = v[k:k + 16][::-1].hex()
+                out['uuids'].append('%s-%s-%s-%s-%s' % (h[:8], h[8:12], h[12:16], h[16:20], h[20:]))
+        elif t == 0x09 or t == 0x08 and 'name' not in out:
+            n = v.split(b'\0')[0].decode('utf-8', 'replace').strip()
+            if n:
+                out['name'] = n
+        elif t == 0x19 and len(v) == 2:
+            out['appearance'] = int.from_bytes(v, 'little')
+    return out
 
 
 def form_factor_of(cls):
@@ -182,7 +238,7 @@ def sdp_parse(b, i=0):
 
 
 def sdp_query(addr):
-    """Return (uuids, modalias) of all services of a remote device."""
+    """Return (uuids, modalias, hands-free RFCOMM channel) of a remote device."""
     s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
     s.settimeout(15)
     try:
@@ -205,19 +261,81 @@ def sdp_query(addr):
     finally:
         s.close()
     records, _ = sdp_parse(data)
-    uuids, modalias = [], None
+    uuids, modalias, hfp = [], None, 0
     for rec in records or []:
         a = dict(zip(rec[0::2], rec[1::2]))
         for u in a.get(1) or []:
             if isinstance(u, tuple) and u[1] not in uuids:
                 uuids.append(u[1])
+        if ('uuid', UUID_HFP) in (a.get(1) or []):
+            for proto in a.get(4) or []:
+                if len(proto) > 1 and proto[0] == ('uuid', uuid16(3)):
+                    hfp = proto[1]
         if uuid16(0x1200) in [u[1] for u in (a.get(1) or []) if isinstance(u, tuple)]:
             try:
                 src = 'bluetooth' if a.get(0x205, 1) == 1 else 'usb'
                 modalias = '%s:v%04Xp%04Xd%04X' % (src, a[0x201], a[0x202], a[0x203])
             except KeyError:
                 pass
-    return uuids, modalias
+    return uuids, modalias, hfp
+
+
+def hfp_battery(addr, channel, sockbox):
+    """Connect as a phone would, for a few seconds: headsets report their
+    battery right after the hands-free connection is set up.  Percent or None."""
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+    sockbox.append(s)
+    try:
+        s.settimeout(10)
+        s.connect((addr, channel))
+        s.settimeout(1)
+        end, buf = time.time() + 8, b''
+
+        def tx(t):
+            s.sendall(b'\r\n' + t.encode() + b'\r\n')
+        while time.time() < end:
+            try:
+                d = s.recv(512)
+            except TimeoutError:
+                continue
+            if not d:
+                break
+            buf += d
+            while b'\r' in buf:
+                line, buf = buf.split(b'\r', 1)
+                c = line.decode('ascii', 'replace').strip()
+                if not c:
+                    continue
+                dbg('hfp %s: %s' % (addr, c))
+                if c.startswith('AT+IPHONEACCEV='):
+                    v = [int(x) for x in re.findall(r'\d+', c[15:])]
+                    kv = dict(zip(v[1::2], v[2::2]))
+                    if 0 <= kv.get(1, -1) <= 9:
+                        tx('OK')
+                        return (kv[1] + 1) * 10
+                m = re.match(r'AT\+BIEV=\s*2\s*,\s*(\d+)$', c)
+                if m and int(m.group(1)) <= 100:
+                    tx('OK')
+                    return int(m.group(1))
+                if c.startswith('AT+BRSF='):
+                    tx('+BRSF: 1024')              # HF indicators, nothing else
+                elif c == 'AT+CIND=?':
+                    tx('+CIND: ("service",(0,1)),("call",(0,1)),("callsetup",(0-3)),("callheld",(0-2)),'
+                       '("signal",(0-5)),("roam",(0,1)),("battchg",(0-5))')
+                elif c == 'AT+CIND?':
+                    tx('+CIND: 1,0,0,0,5,0,5')
+                elif c == 'AT+CHLD=?':
+                    tx('+CHLD: (0,1,2,3)')
+                elif c == 'AT+BIND=?':
+                    tx('+BIND: (2)')
+                elif c == 'AT+BIND?':
+                    tx('+BIND: 2,1')
+                elif c.startswith('AT+XAPL='):
+                    tx('+XAPL=iPhone,2')           # battery reports
+                tx('OK')
+        return None
+    finally:
+        s.close()
 
 
 # ---------------------------------------------------------------- HCI
@@ -279,8 +397,29 @@ OP_PIN_NEG = (0x01, 0x0e)
 OP_AUTH_REQ = (0x01, 0x11)
 OP_NAME_REQ = (0x01, 0x19)
 OP_CHANGE_PTYPE = (0x01, 0x0f)
+OP_ENCRYPT = (0x01, 0x13)
+OP_IO_CAP_REPLY = (0x01, 0x2b)
+OP_CONFIRM_REPLY = (0x01, 0x2c)
+OP_CONFIRM_NEG = (0x01, 0x2d)
+OP_PASSKEY_REPLY = (0x01, 0x2e)
+OP_PASSKEY_NEG = (0x01, 0x2f)
+OP_IO_CAP_NEG = (0x01, 0x34)
+OP_SET_EVENT_MASK = (0x03, 0x01)
+OP_WRITE_SSP_MODE = (0x03, 0x56)
+OP_RESET = (0x03, 0x03)
+OP_WRITE_SCAN = (0x03, 0x1a)
+OP_WRITE_CLASS = (0x03, 0x24)
+OP_WRITE_INQ_SCAN_TYPE = (0x03, 0x43)
+OP_SWITCH_ROLE = (0x02, 0x0b)
+OP_WRITE_LINK_POLICY = (0x02, 0x0d)
+OP_WRITE_EIR = (0x03, 0x52)
+OP_READ_SSP_MODE = (0x03, 0x55)
+SERVICES = (0x110a, 0x110c, 0x111f, 0x1105)
 OP_WRITE_INQ_MODE = (0x03, 0x45)
 OP_WRITE_PAGE_TIMEOUT = (0x03, 0x18)
+OP_LE_SET_EVENT_MASK = (0x08, 0x01)
+OP_LE_SCAN_PARAMS = (0x08, 0x0b)
+OP_LE_SCAN_ENABLE = (0x08, 0x0c)
 
 
 def opcode(t):
@@ -421,8 +560,7 @@ class Adapter(PropObject):
             'Pairable': dbus.Boolean(c.state.get('pairable', True)),
             'PairableTimeout': dbus.UInt32(0),
             'Discovering': dbus.Boolean(c.discovering),
-            'UUIDs': dbus.Array([uuid16(0x1200), uuid16(0x110a), uuid16(0x110c),
-                                 uuid16(0x111f)], signature='s'),
+            'UUIDs': dbus.Array([uuid16(0x1200)] + [uuid16(u) for u in SERVICES], signature='s'),
             'Modalias': dbus.String('usb:v8087p0026d0000'),
             'Roles': dbus.Array(['central', 'peripheral'], signature='s'),
         }}
@@ -484,16 +622,36 @@ class Device(PropObject):
         self.audio = None         # AudioInstance
         self.sdp_busy = False
         self.grace = None         # timer while waiting for a reconnect
+        self.auto_pin = False     # the fixed PIN was tried and not accepted yet
+        self.encrypted = False
+        self.remote_io = None     # IO capability the device reported while pairing
+        self.leads = None         # is the device the central of the link?
+        self.battery = None       # percent
+        self.battery_asked = 0    # when a headset was last asked for it
+        self.battery_sock = []    # the hands-free connection doing that
         super().__init__(bus, path_of(addr))
 
     # -- state
     @property
     def paired(self):
-        return bool(self.info.get('key'))
+        return bool(self.info.get('key') or self.info.get('le_paired'))
+
+    @property
+    def le(self):
+        return bool(self.info.get('le'))
 
     @property
     def connected(self):
         return self.handle is not None
+
+    @property
+    def secure(self):
+        """paired with Secure Simple Pairing: links must be encrypted"""
+        return self.paired and self.info.get('key_type', 0) >= 4
+
+    def is_hid(self):
+        u = self.info.get('uuids') or []
+        return UUID_HID in u or UUID_HOGP in u
 
     def name(self):
         return self.info.get('name')
@@ -518,14 +676,14 @@ class Device(PropObject):
         i = self.info
         d = {
             'Address': dbus.String(self.addr.upper()),
-            'AddressType': dbus.String('public'),
+            'AddressType': dbus.String(i.get('addr_type', 'public')),
             'Alias': dbus.String(self.display_name()),
             'Paired': dbus.Boolean(self.paired),
             'Bonded': dbus.Boolean(self.paired),
             'Trusted': dbus.Boolean(i.get('trusted', False)),
             'Blocked': dbus.Boolean(i.get('blocked', False)),
             'Connected': dbus.Boolean(self.connected),
-            'LegacyPairing': dbus.Boolean(True),
+            'LegacyPairing': dbus.Boolean(not i.get('ssp', False) and not self.le),
             'UUIDs': dbus.Array(i.get('uuids') or [], signature='s'),
             'Adapter': dbus.ObjectPath(ADAPTER_PATH),
             'ServicesResolved': dbus.Boolean(self.connected and bool(i.get('uuids'))),
@@ -535,7 +693,9 @@ class Device(PropObject):
             d['Name'] = dbus.String(i['name'])
         if i.get('class'):
             d['Class'] = dbus.UInt32(i['class'])
-        ic = icon_of(i.get('class')) or ('audio-headset' if self.is_audio() else None)
+        if i.get('appearance'):
+            d['Appearance'] = dbus.UInt16(i['appearance'])
+        ic = (le_icon_of(i.get('appearance'), self.is_hid()) if self.le else icon_of(i.get('class'))) or ('audio-headset' if self.is_audio() else None)
         if ic:
             d['Icon'] = dbus.String(ic)
         if self.rssi is not None:
@@ -543,6 +703,8 @@ class Device(PropObject):
         if i.get('modalias'):
             d['Modalias'] = dbus.String(i['modalias'])
         out = {IF_DEVICE: d}
+        if self.battery is not None:
+            out[IF_BATTERY] = {'Percentage': dbus.Byte(self.battery)}
         if self.is_audio():
             a = self.audio
             out[IF_AUDIO] = {
@@ -673,6 +835,43 @@ class AudioInstance:
         self.dev.changed(IF_AUDIO, 'Profile')
 
 
+def hci_sync(op, params=b'', timeout=3):
+    """Send one command and wait for its answer: return parameters, status first"""
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI)
+    try:
+        s.bind(NODE.encode())
+        s.connect(NODE.encode())
+        filt = bytearray(16)
+        filt[0] = 1 << 3
+        filt[8:16] = b'\xff' * 8
+        s.setsockopt(socket.SOL_HCI, socket.HCI_FILTER, bytes(filt))
+        s.settimeout(timeout)
+        s.send(bytes([1]) + struct.pack('<HB', opcode(op), len(params)) + params)
+        end = time.time() + timeout
+        while time.time() < end:
+            p = s.recv(1024)
+            if len(p) >= 7 and p[0] == 4 and p[1] == 0x0e and struct.unpack('<H', p[4:6])[0] == opcode(op):
+                return p[6:]
+            if len(p) >= 7 and p[0] == 4 and p[1] == 0x0f and struct.unpack('<H', p[5:7])[0] == opcode(op):
+                return p[3:4]
+    except OSError as e:
+        log('HCI command %04x: %s' % (opcode(op), e), syslog.LOG_WARNING)
+    finally:
+        s.close()
+    return b'\xff'
+
+
+def eir_data(name, uuids):
+    """Extended inquiry response: phones show us by name without asking for it"""
+    n = name.encode()
+    t = 0x09
+    if len(n) > 200:
+        n, t = n[:200].decode('utf-8', 'ignore').encode(), 0x08
+    u = b''.join(struct.pack('<H', x) for x in uuids)
+    d = bytes([len(n) + 1, t]) + n + bytes([len(u) + 1, 0x03]) + u
+    return b'\0' + d + bytes(240 - len(d))
+
+
 # ---------------------------------------------------------------- core
 
 class Core:
@@ -702,10 +901,17 @@ class Core:
         self.connect_timers = {}      # addr -> GLib source id
         self.pairing = None           # dict
         self.handles = {}             # handle -> addr
+        self.hidd = None              # bthidd process
+        self.lesec = None             # hcsecd -L process
+        self.le_seen = {}             # addr -> advertising data collected so far
+        self.le_scanning = False
+        self.sdp_reg = None           # connection that keeps our SDP records alive
+        self.ssp = False
         self.powered = self.state.get('powered', True)
         for addr, info in self.state['devices'].items():
             self._export(addr, info, announce=False)
         GLib.timeout_add_seconds(30, self.gc)
+        GLib.timeout_add_seconds(5, self.watch_batteries)
         self.try_attach()
 
     # -- persistence
@@ -823,18 +1029,27 @@ class Core:
         self.address = m.group(1).upper()
         rc, out = hccontrol('read_local_name')
         m = re.search(r'Local name:\s*(.*)', out)
-        self.local_name = m.group(1).strip() if m else 'FreeBSD'
+        # rc.d/bluetooth calls it "host (ubt0)"
+        self.local_name = re.sub(r' \(ubt\d+\)$', '', m.group(1).strip()) if m else 'FreeBSD'
         rc, out = hccontrol('read_class_of_device')
         m = re.search(r'Class:\s*([0-9a-fA-F:]+)', out)
         if m:
-            self.local_class = int(m.group(1).replace(':', ''), 16)
+            # audio, object transfer, capturing, rendering, networking
+            self.local_class = int(m.group(1).replace(':', ''), 16) & 0x1fff | 0x3e0000
+        self.enable_ssp()
+        # default events + extended inquiry, sync connections, Simple Pairing, LE meta
+        self.hci.cmd(*OP_SET_EVENT_MASK, struct.pack('<Q', 0x2CBFFFFFFFFFFFFF))
+        if LE:
+            self.hci.cmd(*OP_LE_SET_EVENT_MASK, struct.pack('<Q', 0x1f))
         self.hci.cmd(*OP_WRITE_INQ_MODE, b'\x02')
+        self.hci.cmd(*OP_WRITE_CLASS, struct.pack('<I', self.local_class)[:3])
+        # interlaced: others find us twice as fast
+        self.hci.cmd(*OP_WRITE_INQ_SCAN_TYPE, b'\x01')
         # 6.4 s instead of the default 5.12 s (3 tries stay under the 25 s D-Bus timeout): headsets busy with another host
         # or in a slow page-scan mode often miss the first train.
         self.hci.cmd(*OP_WRITE_PAGE_TIMEOUT, struct.pack('<H', 0x2800))
-        if self.state.get('alias') and self.state['alias'] != self.local_name:
-            hccontrol('change_local_name', self.state['alias'])
-            self.local_name = self.state['alias']
+        self.local_name = self.state.get('alias') or self.local_name
+        self.publish_name()
         self.powered = self.state.get('powered', True)
         self.discoverable = False
         self.apply_scan()
@@ -844,7 +1059,48 @@ class Core:
         for dev in self.devices.values():
             self.root.added(dev)
         log('adapter %s (%s) attached' % (self.address, self.local_name))
+        if LE:      # left over from a bluezd that was killed
+            run('/bin/pkill', '-f', '^%s/(hcsecd|bthidd) ' % re.escape(LEDIR))
+        self.start_lesec()
+        self.start_hidd()
+        self.announce_services()
         return False
+
+    def enable_ssp(self):
+        """Simple Pairing, without which phones pair with a PIN and then hang
+        up.  The controller refuses the command while it scans, and
+        rc.d/bluetooth turns page scan on before we come."""
+        hci_sync(OP_WRITE_SCAN, b'\0')
+        for again in (False, True):
+            st = hci_sync(OP_WRITE_SSP_MODE, b'\x01')
+            if st[:1] == b'\0' and hci_sync(OP_READ_SSP_MODE)[:2] == b'\0\x01':
+                log('Simple Pairing is on')
+                self.ssp = True
+                self.drop_legacy_keys()
+                return
+            log('Simple Pairing refused, status 0x%s' % st[:1].hex(), syslog.LOG_WARNING)
+            if again or re.search(r'\bOPEN\b', hccontrol('read_connection_list')[1]):
+                break
+            # a freshly reset controller scans for nobody
+            hci_sync(OP_RESET)
+            for c in ('read_bd_addr', 'read_local_supported_features', 'read_buffer_size', 'initialize'):
+                hccontrol(c)
+        self.ssp = False
+
+    def drop_legacy_keys(self):
+        """A phone or computer paired with a PIN before Simple Pairing worked
+        does not accept that any more; it has to be paired again."""
+        for dev in self.devices.values():
+            i = dev.info
+            if i.get('key') and i.get('key_type') == 0 and (i.get('class') or 0) >> 8 & 0x1f in (1, 2):
+                log('%s (%s) was paired the old way, pair it again' % (dev.addr, dev.display_name()))
+                i.pop('key')
+                i.pop('pin', None)
+                self.save()
+
+    def publish_name(self):
+        hccontrol('change_local_name', self.local_name)
+        self.hci.cmd(*OP_WRITE_EIR, eir_data(self.local_name, SERVICES))
 
     def on_hci_error(self, e):
         log('HCI socket error: %r — adapter gone' % (e,), syslog.LOG_WARNING)
@@ -853,9 +1109,13 @@ class Core:
         except Exception:
             pass
         self.hci = None
+        self.le_scanning = False
+        self.stop_hidd()
+        self.stop_lesec()
         for dev in self.devices.values():
             self.stop_audio(dev)
             dev.handle = None
+            dev.battery = None
             dev.rssi = None
             if self.adapter:
                 self.root.removed(dev)
@@ -873,7 +1133,12 @@ class Core:
         rc, out = hccontrol('read_connection_list')
         for line in out.splitlines():
             f = line.split()
-            if len(f) >= 3 and re.match(r'^[0-9a-f:]{17}$', f[0], re.I) and f[2] == 'ACL':
+            if len(f) >= 3 and re.match(r'^[0-9a-f:]{17}$', f[0], re.I) and f[2] == 'LE' and f[-1] == 'OPEN':
+                dev = self.devices.get(f[0].lower())
+                if dev and dev.le:
+                    dev.handle = int(f[1])
+                    self.handles[dev.handle] = dev.addr
+            elif len(f) >= 3 and re.match(r'^[0-9a-f:]{17}$', f[0], re.I) and f[2] == 'ACL':
                 addr, h = f[0].lower(), int(f[1])
                 dev = self.device(addr)
                 dev.handle = h
@@ -900,7 +1165,8 @@ class Core:
     def apply_scan(self):
         mode = 0
         if self.powered:
-            mode = 3 if self.discoverable else 2
+            # whoever searches wants to be found as well
+            mode = 3 if self.discoverable or self.discovering else 2
         hccontrol('write_scan_enable', str(mode))
 
     # -- adapter properties
@@ -917,6 +1183,11 @@ class Core:
             for dev in self.devices.values():
                 if dev.connected:
                     self.disconnect(dev)
+            self.stop_hidd()
+            self.stop_lesec()         # also ends LE auto-connect
+        else:
+            self.start_lesec()
+            self.start_hidd()
         self.apply_scan()
         self.adapter.changed(IF_ADAPTER, 'Powered', 'PowerState', 'Discoverable')
 
@@ -940,8 +1211,8 @@ class Core:
 
     def set_alias(self, name):
         name = name or 'FreeBSD'
-        hccontrol('change_local_name', name)
         self.local_name = name
+        self.publish_name()
         self.state['alias'] = name
         self.save()
         self.adapter.changed(IF_ADAPTER, 'Alias', 'Name')
@@ -1001,6 +1272,9 @@ class Core:
         if not self.discovering:
             self.discovering = True
             self.adapter.changed(IF_ADAPTER, 'Discovering')
+            self.le_seen.clear()
+            self.le_scan(True)
+            self.apply_scan()
             self.inquiry()
 
     def _disc_client_gone(self, sender):
@@ -1014,19 +1288,335 @@ class Core:
         w.cancel()
         if not self.disc_clients and self.discovering:
             self.discovering = False
+            self.le_scan(False)
             if self.inquiry_running:
                 self.hci.cmd(*OP_INQUIRY_CANCEL)
                 self.inquiry_running = False
+            self.apply_scan()
             self.adapter.changed(IF_ADAPTER, 'Discovering')
 
     def inquiry(self):
-        if not self.discovering or not self.hci:
+        if not self.discovering or not self.hci or self.le_pairing():
             return False
         if self.name_busy or self.name_queue:
             self.next_name()
             return False
         self.inquiry_running = True
-        self.hci.cmd(*OP_INQUIRY, b'\x33\x8b\x9e' + bytes([4, 0]))   # GIAC, 5.12 s
+        self.hci.cmd(*OP_INQUIRY, b'\x33\x8b\x9e' + bytes([2 if self.music() else 4, 0]))   # GIAC, x 1.28 s
+        return False
+
+    # -- Low Energy: discovery
+    def le_pairing(self):
+        return bool(self.pairing and self.pairing.get('le'))
+
+    def le_scan(self, on):
+        """Active scan next to the inquiry.  bthidcontrol scans for itself
+        while pairing, so ours stops then."""
+        if not LE or not self.hci or on == self.le_scanning or on and self.le_pairing():
+            return
+        self.le_scanning = on
+        if on:
+            # 50 of 100 ms; next to music 15 of 100, or it stutters
+            self.hci.cmd(*OP_LE_SCAN_PARAMS, struct.pack('<BHHBB', 1, 160, 24 if self.music() else 80, 0, 0))
+        self.hci.cmd(*OP_LE_SCAN_ENABLE, bytes([int(on), 0]))
+
+    def on_le_reports(self, p):
+        """LE Advertising Report: arrays over the reports, after their number"""
+        n = p[0]
+        types, atypes, addrs, lens = p[1:1 + n], p[1 + n:1 + 2 * n], p[1 + 2 * n:1 + 8 * n], p[1 + 8 * n:1 + 9 * n]
+        data = p[1 + 9 * n:]
+        if len(lens) < n or len(data) < sum(lens) + n:
+            return
+        rssi, i = data[sum(lens):], 0
+        for k in range(n):
+            d, i = data[i:i + lens[k]], i + lens[k]
+            if types[k] in (0, 1, 4):               # connectable, or a scan response
+                self.found_le(bytes_to_addr(addrs[6 * k:6 * k + 6]), atypes[k] & 1, d,
+                              struct.unpack('b', rssi[k:k + 1])[0])
+
+    def found_le(self, addr, random, data, rssi):
+        dev = self.devices.get(addr)
+        if dev and not dev.le:
+            return                                   # known as a classic device
+        ad = ad_parse(data)
+        seen = self.le_seen.setdefault(addr, {'uuids': []})
+        seen['uuids'] += [u for u in ad.pop('uuids') if u not in seen['uuids']]
+        seen.update(ad)
+        if len(self.le_seen) > 500:
+            self.le_seen.clear()
+        hid = UUID_HOGP in seen['uuids'] or (seen.get('appearance') or 0) >> 6 == 0x0f
+        if dev is None:
+            # Beacons, TVs and the like send no name; a device that is also
+            # classic (flag "BR/EDR Not Supported" is clear) shows up in the inquiry.
+            if not hid and (not seen.get('name') or not random and not seen.get('flags', 0) & 4):
+                return
+            dev = self._export(addr, {'le': True, 'addr_type': 'random' if random else 'public',
+                                      'name': seen.get('name'), 'appearance': seen.get('appearance'),
+                                      'uuids': list(seen['uuids'])})
+        dev.last_seen = time.time()
+        ch = []
+        if seen.get('name') and dev.info.get('name') != seen['name']:
+            dev.info['name'] = seen['name']
+            ch += ['Name', 'Alias']
+        if seen.get('appearance') and dev.info.get('appearance') != seen['appearance']:
+            dev.info['appearance'] = seen['appearance']
+            ch += ['Appearance', 'Icon']
+        more = [u for u in seen['uuids'] if u not in (dev.info.get('uuids') or [])]
+        if more:
+            dev.info['uuids'] = (dev.info.get('uuids') or []) + more
+            ch += ['UUIDs', 'Icon']
+        if dev.rssi is None or abs(dev.rssi - rssi) >= 5:    # not on every packet
+            dev.rssi = rssi
+            ch.append('RSSI')
+        if ch:
+            dev.changed(IF_DEVICE, *ch)
+            if dev.addr in self.state['devices'] and ch != ['RSSI']:
+                self.save()
+
+    # -- Low Energy: security (hcsecd -L) and connections
+    def start_lesec(self):
+        """(Re)write the list of devices hcsecd may secure and (re)load it.
+        It forgets the keys of devices that are no longer listed."""
+        if not LE:
+            return
+        devs = [d for d in self.devices.values() if d.le and
+                (d.paired or self.le_pairing() and self.pairing['dev'] is d)]
+        if not devs or not self.powered or not self.hci:
+            return self.stop_lesec()
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        with open(LE_CONF + '.tmp', 'w') as f:
+            for d in devs:
+                f.write('device {\n\tbdaddr\t%s;\n\tname\t"%s";\n\tkey\tnokey;\n\tpin\tnopin;\n}\n' % (
+                    d.addr, re.sub(r'[^A-Za-z0-9 ._-]', '', d.display_name())[:30] or 'device'))
+        os.rename(LE_CONF + '.tmp', LE_CONF)
+        if self.lesec and self.lesec.poll() is None:
+            self.lesec.send_signal(signal.SIGHUP)
+            return
+        try:
+            self.lesec = subprocess.Popen([LEDIR + '/hcsecd', '-d', '-L', '-f', LE_CONF],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL)
+            log('LE security started, %d device(s)' % len(devs))
+        except OSError as e:
+            log('cannot start hcsecd: %r' % e, syslog.LOG_ERR)
+
+    def stop_lesec(self):
+        p, self.lesec = self.lesec, None
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    def on_le_connected(self, handle, addr):
+        dev = self.devices.get(addr)
+        if not dev or not dev.le:
+            return
+        dev.handle = handle
+        self.handles[handle] = addr
+        dev.last_seen = time.time()
+        self.connect_done(addr)
+        log('connected %s (%s) handle %d, LE' % (addr, dev.display_name(), handle))
+        dev.changed(IF_DEVICE, 'Connected', 'ServicesResolved')
+        if not self.powered or dev.info.get('blocked'):
+            self.hci.cmd(*OP_DISCONNECT, struct.pack('<HB', handle, 0x13))
+        for ok, err in self.pending_connect.pop(addr, []):
+            ok()
+
+    def connect_le(self, dev, ok, err):
+        """The controller connects to paired devices by itself as soon as
+        they wake up: make sure that runs, then wait for it."""
+        if not dev.paired:
+            return err(BluezError('Failed', 'Pair the device first'))
+        if not self.lesec or self.lesec.poll() is not None:
+            self.start_lesec()
+        self.start_hidd()
+        lst = self.pending_connect.setdefault(dev.addr, [])
+        lst.append((ok, err))
+        if len(lst) == 1:
+            self.connect_timers[dev.addr] = GLib.timeout_add_seconds(
+                20, lambda a=dev.addr: self._connect_timeout(a) and False)
+
+    def pair_le(self, dev):
+        p = self.pairing
+        self.le_scan(False)
+        if self.inquiry_running:
+            self.hci.cmd(*OP_INQUIRY_CANCEL)
+            self.inquiry_running = False
+        self.start_lesec()
+
+        def passkey(n):
+            if self.pairing is p:
+                self.on_passkey_notify(dev.addr, n)
+            return False
+
+        def work():
+            """bthidcontrol connects, hcsecd pairs, passkeys come through its socket"""
+            pipe, out = None, b''
+            try:
+                for _ in range(30):
+                    try:
+                        pipe = socket.socket(socket.AF_UNIX)
+                        pipe.connect(LE_PASSKEYS)
+                        break
+                    except OSError:
+                        pipe.close()
+                        pipe = None
+                        time.sleep(0.1)
+                time.sleep(0.5)                       # hcsecd reads its new list
+                if p.get('over'):
+                    raise OSError('cancelled')
+                proc = p['proc'] = subprocess.Popen(
+                    [BTHIDCONTROL, '-a', dev.addr, 'query'], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                errs = b''
+                fds = {proc.stdout, proc.stderr} | ({pipe} if pipe else set())
+                while proc.stdout in fds or proc.stderr in fds:
+                    for fd in select.select(list(fds), [], [], 5)[0]:
+                        d = os.read(fd.fileno(), 4096)
+                        if not d:
+                            fds.discard(fd)
+                        elif fd is proc.stdout:
+                            out += d
+                        elif fd is proc.stderr:
+                            errs += d
+                        else:
+                            for a, n in re.findall(rb'passkey (\S+) (\d+)', d):
+                                if a.decode().lower() == dev.addr:
+                                    GLib.idle_add(passkey, int(n))
+                res = (proc.wait(), out.decode('utf-8', 'replace'), errs.decode('utf-8', 'replace'))
+            except Exception as e:
+                res = (-1, '', str(e))
+            finally:
+                if pipe:
+                    pipe.close()
+            GLib.idle_add(done, res)
+
+        def done(res):
+            if self.pairing is not p:
+                return False                          # cancelled or timed out
+            rc, conf, errs = res
+            hid = rc == 0 and 'device' in conf
+            try:
+                bonded = any(l.lower().startswith(dev.addr) for l in open(LE_KEYS))
+            except OSError:
+                bonded = False
+            if not hid and not bonded:
+                self.finish_pairing(BluezError('AuthenticationFailed', errs.strip()[-200:] or 'Pairing failed'))
+                return False
+            if hid:
+                self.write_hid_config(self.hid_without(self.hid_config(), dev.addr) + conf.rstrip() + '\n')
+                if not dev.is_hid():
+                    dev.info['uuids'] = (dev.info.get('uuids') or []) + [UUID_HOGP]
+                    dev.changed(IF_DEVICE, 'UUIDs', 'Icon')
+            else:
+                log('%s is paired but is not a keyboard or mouse: %s' % (dev.addr, errs.strip()[-200:]))
+            dev.info['le_paired'] = True
+            self.keep(dev)
+            self.save()
+            dev.changed(IF_DEVICE, 'Paired', 'Bonded')
+            self.finish_pairing()
+            if hid:
+                self.start_hidd(restart=True)
+            return False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # -- battery
+    def set_battery(self, dev, percent):
+        if percent == dev.battery:
+            return
+        had, dev.battery = dev.battery is not None, percent
+        if not self.adapter:
+            return
+        if percent is None:
+            self.root.removed(dev, [IF_BATTERY])
+        elif had:
+            dev.changed(IF_BATTERY, 'Percentage')
+        else:
+            log('battery of %s: %d%%' % (dev.addr, percent))
+            self.root.added(dev, only=[IF_BATTERY])
+
+    def watch_batteries(self):
+        """bthidd and the HFP backend of virtual_oss leave the level in a file"""
+        if LE and self.lesec and self.lesec.poll() is not None:
+            log('hcsecd ended, starting it again', syslog.LOG_WARNING)
+            self.lesec = None
+            self.start_lesec()
+        for dev in list(self.devices.values()):
+            f = BATTERY_FILE % dev.addr
+            if not dev.connected:
+                if dev.battery is not None and not dev.grace:
+                    self.set_battery(dev, None)
+                    dev.battery_asked = 0
+                    try:
+                        os.unlink(f)
+                    except OSError:
+                        pass
+                continue
+            try:
+                n = int(open(f).read())
+                os.unlink(f)
+                if 0 <= n <= 100:
+                    self.set_battery(dev, n)
+                    dev.battery_asked = time.time()
+            except (OSError, ValueError):
+                pass
+            a = dev.audio
+            if (a and a.running and a.profile == 'a2dp' and dev.info.get('hfp_channel') and
+                    not dev.battery_sock and time.time() - dev.battery_asked > 600):
+                self.ask_battery(dev)
+        return True
+
+    def ask_battery(self, dev):
+        dev.battery_asked = time.time()
+
+        def work():
+            try:
+                res = hfp_battery(dev.addr, dev.info['hfp_channel'], dev.battery_sock)
+            except Exception as e:
+                res = e
+            GLib.idle_add(done, res)
+
+        def done(res):
+            dev.battery_sock.clear()
+            if isinstance(res, int):
+                if dev.connected:
+                    self.set_battery(dev, res)
+            else:
+                log('battery of %s not reported%s' % (dev.addr, ': %s' % res if res else ''))
+            return False
+        dev.battery_sock.append(None)                 # busy, before the thread opens it
+        threading.Thread(target=work, daemon=True).start()
+
+    # -- SDP: bluez-obexd takes files; sdpd wants its record from root
+    def announce_services(self, retries=5):
+        if self.sdp_reg:
+            self.sdp_reg.close()
+            self.sdp_reg = None
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(3)
+        try:
+            s.connect(SDP_SOCKET)
+            for uuid, data in ((0x1105, bytes([OPP_CHANNEL, 1, 0xff]) + bytes(29)),):
+                data = struct.pack('>H', uuid) + bytes(6) + data
+                s.sendall(struct.pack('>BHH', 0x81, 1, len(data)) + data)
+                r = s.recv(512)
+                if len(r) < 7 or r[5:7] != b'\0\0':
+                    raise OSError('sdpd refused %04x: %s' % (uuid, r.hex()))
+            self.sdp_reg = s
+            GLib.io_add_watch(s.fileno(), GLib.IO_HUP | GLib.IO_ERR, self.sdpd_gone, s)
+            log('file transfer announced')
+        except OSError as e:
+            s.close()
+            log('cannot announce services: %s' % e, syslog.LOG_WARNING)
+            if retries:                               # sdpd may start after us
+                GLib.timeout_add_seconds(20, lambda: self.announce_services(retries - 1) and False)
+
+    def sdpd_gone(self, fd, cond, s):
+        if self.sdp_reg is s:
+            GLib.timeout_add_seconds(3, lambda: self.announce_services() and False)
         return False
 
     def found(self, addr, cls=None, rssi=None, name=None):
@@ -1087,6 +1677,8 @@ class Core:
             return err(BluezError('NotReady', 'Adapter is not powered'))
         if dev.info.get('blocked'):
             return err(BluezError('Failed', 'Device is blocked'))
+        if dev.le and not dev.connected:
+            return self.connect_le(dev, ok, err)
         if dev.connected:
             if dev.is_audio() and not dev.audio:
                 self.start_audio(dev)
@@ -1150,7 +1742,37 @@ class Core:
             GLib.timeout_add_seconds(5, lambda a=dev.addr: [f() for f in self.pending_disconnect.pop(a, [])] and False)
         self.hci.cmd(*OP_DISCONNECT, struct.pack('<HB', dev.handle, 0x13))
 
+    def music(self):
+        return any(d.audio for d in self.devices.values())
+
+    def take_lead(self, dev, handle, tries=3):
+        """Be the central of every link.  A phone that leads its own link has
+        its own clock, and the radio then loses time for the headset."""
+        if dev.handle != handle or not self.hci or self.pairing:
+            return
+        if dev.leads is False:
+            # the phone must not take it back; sniff stays allowed
+            self.hci.cmd(*OP_WRITE_LINK_POLICY, struct.pack('<HH', handle, 0x0004))
+            return
+        self.hci.cmd(*OP_SWITCH_ROLE, addr_to_bytes(dev.addr) + b'\0')
+        if tries > 1:
+            GLib.timeout_add_seconds(5, lambda: self.take_lead(dev, handle, tries - 1) and False)
+
+    def on_role(self, status, addr, role):
+        dev = self.devices.get(addr)
+        if not dev:
+            return
+        if status:
+            log('%s keeps the lead of its link (0x%02x)' % (addr, status))
+            return
+        dev.leads = role == 1                    # our role: 0 central, 1 peripheral
+        if not dev.leads and dev.handle is not None:
+            self.take_lead(dev, dev.handle)
+
     def on_connected(self, dev, handle):
+        dev.leads = None
+        for wait in (3, 20):                     # after pairing and encryption
+            GLib.timeout_add_seconds(wait, lambda: self.take_lead(dev, handle) and False)
         if dev.grace:
             GLib.source_remove(dev.grace)
             dev.grace = None
@@ -1168,12 +1790,37 @@ class Core:
             self.hci.cmd(*OP_AUTH_REQ, struct.pack('<H', handle))
         explicit = self.pending_connect.pop(dev.addr, [])
         if explicit or dev.paired:
-            if not dev.info.get('uuids'):
-                self.resolve_services(dev, then_audio=True)
-            elif dev.is_audio():
-                GLib.timeout_add_seconds(1, lambda: self.auto_audio(dev) and False)
+            if dev.secure and not self.pairing:
+                self.hci.cmd(*OP_AUTH_REQ, struct.pack('<H', handle))
+                # goes on in on_encrypted(); do not wait forever for it
+                GLib.timeout_add_seconds(5, lambda: self.use_services(dev, handle) and False)
+            elif not self.pairing or self.pairing['dev'] is not dev:
+                GLib.timeout_add_seconds(1, lambda: self.use_services(dev, handle) and False)
         for ok, err in explicit:
             ok()
+
+    def use_services(self, dev, handle):
+        if dev.handle != handle or not self.powered:
+            return
+        if not dev.info.get('uuids') or UUID_HFP in dev.info['uuids'] and 'hfp_channel' not in dev.info:
+            self.resolve_services(dev, then_audio=True)
+        else:
+            self.auto_audio(dev)
+
+    def on_encrypted(self, status, handle, on):
+        dev = self.devices.get(self.handles.get(handle))
+        if not dev:
+            return
+        if status:
+            log('encryption with %s failed: 0x%02x' % (dev.addr, status), syslog.LOG_WARNING)
+        dev.encrypted = not status and bool(on)
+        if dev.le:
+            return
+        if self.pairing and self.pairing.get('handle') == handle:
+            if self.pairing.get('encrypting'):
+                self.finish_pairing(BluezError('AuthenticationFailed', 'Encryption failed') if status else None)
+        elif dev.encrypted and dev.paired:
+            self.use_services(dev, handle)
 
     def on_disconnected(self, handle, reason):
         addr = self.handles.pop(handle, None)
@@ -1184,6 +1831,9 @@ class Core:
             return
         log('disconnected %s reason 0x%02x' % (addr, reason))
         dev.handle = None
+        dev.encrypted = False
+        if not dev.info.get('hfp_channel', 1):        # could not be read: try again next time
+            del dev.info['hfp_channel']
         if dev.audio and self.powered and not dev.info.get('blocked') and reason != 0x16:
             # Many headsets drop the ACL when the A2DP stream closes (profile
             # switch) and reconnect a moment later; virtual_oss reconnects by
@@ -1194,7 +1844,7 @@ class Core:
             dev.changed(IF_DEVICE, 'Connected', 'ServicesResolved')
         for f in self.pending_disconnect.pop(addr, []):
             f()
-        if self.pairing and self.pairing['dev'] is dev:
+        if self.pairing and self.pairing['dev'] is dev and not self.le_pairing():
             self.finish_pairing(BluezError('AuthenticationFailed', 'Disconnected'))
 
     def _grace_over(self, dev):
@@ -1206,7 +1856,7 @@ class Core:
         return False
 
     def resolve_services(self, dev, then_audio=False):
-        if dev.sdp_busy:
+        if dev.sdp_busy or dev.le:
             return
         dev.sdp_busy = True
 
@@ -1221,8 +1871,13 @@ class Core:
             dev.sdp_busy = False
             if isinstance(res, Exception):
                 log('SDP %s failed: %r' % (dev.addr, res), syslog.LOG_WARNING)
+                if dev.info.get('uuids'):             # only the channel was missing
+                    dev.info['hfp_channel'] = 0
+                    if then_audio:
+                        self.auto_audio(dev)
                 return False
-            uuids, modalias = res
+            uuids, modalias, hfp = res
+            dev.info['hfp_channel'] = hfp
             was_audio = dev.is_audio()
             dev.info['uuids'] = uuids
             if modalias:
@@ -1235,9 +1890,73 @@ class Core:
             log('SDP %s: %s' % (dev.addr, ' '.join(u[4:8] for u in uuids)))
             if then_audio and dev.connected:
                 self.auto_audio(dev)
+            if dev.is_hid() and dev.paired:
+                self.setup_hid(dev)
             return False
 
         threading.Thread(target=work, daemon=True).start()
+
+    # -- keyboards and mice: bthidd(8) reads its config only at start
+    def hid_config(self):
+        try:
+            return open(BTHIDD_CONF).read()
+        except OSError:
+            return ''
+
+    @staticmethod
+    def hid_without(conf, addr):
+        return re.sub(r'(?ms)^device\s*\{(?:(?!^\}).)*?bdaddr\s+%s\s*;.*?^\}\s*' % re.escape(addr), '', conf, flags=re.I)
+
+    def write_hid_config(self, conf):
+        with open(BTHIDD_CONF + '.tmp', 'w') as f:
+            f.write(conf)
+        os.rename(BTHIDD_CONF + '.tmp', BTHIDD_CONF)
+
+    def setup_hid(self, dev):
+        if re.search(r'bdaddr\s+%s\s*;' % re.escape(dev.addr), self.hid_config(), re.I):
+            return self.start_hidd()
+
+        def work():
+            GLib.idle_add(done, run(BTHIDCONTROL, '-a', dev.addr, 'Query', timeout=30))
+
+        def done(res):
+            rc, out = res
+            if rc != 0 or 'device' not in out:
+                log('cannot read HID descriptor of %s: %s' % (dev.addr, out.strip()[:200]), syslog.LOG_ERR)
+                return False
+            self.write_hid_config(self.hid_without(self.hid_config(), dev.addr) + out.rstrip() + '\n')
+            log('HID device %s configured' % dev.addr)
+            self.start_hidd(restart=True)
+            return False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def stop_hidd(self):
+        if self.hidd and self.hidd.poll() is None:
+            self.hidd.terminate()
+            try:
+                self.hidd.wait(3)
+            except subprocess.TimeoutExpired:
+                self.hidd.kill()
+        self.hidd = None
+
+    def start_hidd(self, restart=False):
+        if not self.powered or not any(d.is_hid() and d.paired for d in self.devices.values()) or not self.hid_config():
+            return self.stop_hidd()
+        if self.hidd and self.hidd.poll() is None:
+            if not restart:
+                return
+            if LE:                                    # re-reads its file, other devices stay connected
+                return self.hidd.send_signal(signal.SIGHUP)
+            self.stop_hidd()
+        for mod in ('uinput', 'kbdmux', 'vkbd'):
+            run('/sbin/kldload', '-n', mod)
+        try:
+            self.hidd = subprocess.Popen([BTHIDD, '-d', '-u'], stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log('bthidd started')
+        except OSError as e:
+            log('cannot start bthidd: %r' % e, syslog.LOG_ERR)
 
     # -- audio
     def alias_of(self, dev):
@@ -1295,6 +2014,11 @@ class Core:
     def set_profile(self, dev, profile):
         if profile not in dev.profiles():
             raise BluezError('NotSupported', 'Profile %s not supported by device' % profile)
+        for s in dev.battery_sock:                    # the backend needs that channel
+            try:
+                s and s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if dev.audio:
             dev.audio.switch(profile)
         log('audio %s: profile %s' % (dev.addr, profile))
@@ -1311,6 +2035,9 @@ class Core:
         self.pairing['timer'] = GLib.timeout_add_seconds(
             70, lambda: self.finish_pairing(BluezError('AuthenticationTimeout')) and False)
         log('pairing %s' % dev.addr)
+        if dev.le:
+            self.pairing['le'] = True
+            return self.pair_le(dev)
         if dev.connected:
             self.pairing['handle'] = dev.handle
             self.hci.cmd(*OP_AUTH_REQ, struct.pack('<H', dev.handle))
@@ -1324,6 +2051,16 @@ class Core:
             return
         GLib.source_remove(p['timer'])
         dev = p['dev']
+        if p.get('le'):
+            p['over'] = True
+            if p.get('proc') and p['proc'].poll() is None:
+                p['proc'].terminate()
+            if error:
+                p['created'] = True
+                self.start_lesec()                    # without this device
+            if self.discovering:
+                self.le_scan(True)
+                GLib.timeout_add(300, self.inquiry)
         if error:
             log('pairing %s failed: %s' % (dev.addr, error.get_dbus_name()))
             p['err'](error)
@@ -1372,6 +2109,14 @@ class Core:
                 self.finish_pairing(BluezError('AuthenticationRejected'))
 
         log('PIN code request from %s' % addr)
+        # Headsets, speakers and mice have no way to enter a PIN: it is fixed, nearly
+        # always 0000.  Answer it like BlueZ's autopair, ask the user only if that failed.
+        cls = dev.info.get('class') or 0
+        fixed = ((cls >> 8) & 0x1f) == 4 or dev.is_audio() or \
+            ((cls >> 8) & 0x1f == 5 and (cls >> 6) & 3 == 2)
+        if fixed and not dev.auto_pin:
+            dev.auto_pin = True
+            return reply(dev.info.get('pin') or '0000')
         if not self.agent_call(sender, 'RequestPinCode', 'o', [dbus.ObjectPath(dev.path)],
                                reply, fail):
             fail(None)
@@ -1391,15 +2136,93 @@ class Core:
         dev = self.device(addr)
         was = dev.paired
         dev.info['key'] = key[::-1].hex()
-        dev.info['key_type'] = ktype
+        if ktype != 6:                       # 6: same kind of key, only changed
+            dev.info['key_type'] = ktype
         self.keep(dev)
         self.save()
+        dev.auto_pin = False
         log('new link key for %s (type %d)' % (addr, ktype))
         if not was:
             dev.changed(IF_DEVICE, 'Paired', 'Bonded')
 
+    # -- Secure Simple Pairing (Bluetooth 2.1+)
+    def on_io_request(self, addr):
+        if NO_SECURITY:
+            return
+        dev = self.device(addr)
+        mine = self.pairing and self.pairing['dev'] is dev
+        if dev.info.get('blocked') or not (mine or self.state.get('pairable', True)):
+            self.hci.cmd(*OP_IO_CAP_NEG, addr_to_bytes(addr) + b'\x18')    # pairing not allowed
+            return
+        s, _ = self.agent_for(self.pairing['sender'] if mine else None)
+        cap = IO_CAPS.get(self.agents[s][1], 1) if s else 3
+        # no OOB data; general bonding, with MITM protection if the agent can show something
+        self.hci.cmd(*OP_IO_CAP_REPLY, addr_to_bytes(addr) + bytes([cap, 0, 4 if cap == 3 else 5]))
+
+    def on_io_response(self, addr, cap):
+        dev = self.device(addr)
+        dev.remote_io = cap
+        if not dev.info.get('ssp'):
+            dev.info['ssp'] = True
+            dev.changed(IF_DEVICE, 'LegacyPairing')
+
+    def ssp_ask(self, addr, method, sig, extra, accept, neg):
+        """Ask the pairing agent; accept(reply) sends the answer, neg is the refusal opcode."""
+        dev = self.device(addr)
+        p = self.pairing if self.pairing and self.pairing['dev'] is dev else None
+
+        def fail(e):
+            log('%s for %s refused' % (method, addr))
+            self.hci.cmd(*neg, addr_to_bytes(addr))
+            if p and self.pairing is p:
+                self.finish_pairing(BluezError('AuthenticationRejected'))
+
+        # without an agent agent_call() reports the failure itself
+        self.agent_call(p['sender'] if p else None, method, 'o' + sig,
+                        [dbus.ObjectPath(dev.path)] + extra, accept, fail)
+
+    def on_confirm_request(self, addr, number):
+        dev = self.device(addr)
+        mine = self.pairing and self.pairing['dev'] is dev
+
+        def accept(*a):
+            self.hci.cmd(*OP_CONFIRM_REPLY, addr_to_bytes(addr))
+
+        if dev.remote_io == 3:             # headsets, mice: nothing to compare
+            if mine:
+                return accept()
+            return self.ssp_ask(addr, 'RequestAuthorization', '', [], accept, OP_CONFIRM_NEG)
+        self.ssp_ask(addr, 'RequestConfirmation', 'u', [dbus.UInt32(number)], accept, OP_CONFIRM_NEG)
+
+    def on_passkey_request(self, addr):
+        self.ssp_ask(addr, 'RequestPasskey', '', [], lambda n: self.hci.cmd(
+            *OP_PASSKEY_REPLY, addr_to_bytes(addr) + struct.pack('<I', int(n))), OP_PASSKEY_NEG)
+
+    def on_passkey_notify(self, addr, number):
+        dev = self.device(addr)
+        sender = self.pairing['sender'] if self.pairing and self.pairing['dev'] is dev else None
+        self.agent_call(sender, 'DisplayPasskey', 'ouq',
+                        [dbus.ObjectPath(dev.path), dbus.UInt32(number), dbus.UInt16(0)],
+                        lambda *a: None, lambda e: None)
+
+    def on_ssp_complete(self, status, addr):
+        log('simple pairing with %s: status 0x%02x' % (addr, status))
+        if status and self.pairing and self.pairing['dev'].addr == addr:
+            self.finish_pairing(BluezError('AuthenticationFailed', 'HCI status 0x%02x' % status))
+
     def on_auth_complete(self, status, handle):
         p = self.pairing
+        dev = self.devices.get(self.handles.get(handle))
+        if dev and dev.secure and status == 0:
+            if p and p.get('handle') == handle:
+                p['encrypting'] = True
+            if dev.encrypted:
+                self.on_encrypted(0, handle, 1)
+            else:
+                self.hci.cmd(*OP_ENCRYPT, struct.pack('<HB', handle, 1))
+            return
+        if status and dev and not p:
+            log('authentication with %s failed: 0x%02x' % (dev.addr, status), syslog.LOG_WARNING)
         if p and p.get('handle') == handle:
             if status == 0:
                 self.finish_pairing()
@@ -1413,8 +2236,15 @@ class Core:
         if dev.connected:
             self.disconnect(dev)
         log('removing %s' % dev.addr)
+        hid = dev.is_hid()
         self.drop_device(dev)
         self.save()
+        if dev.le:
+            self.start_lesec()                        # forgets its keys
+        if hid:
+            self.write_hid_config(self.hid_without(self.hid_config(), dev.addr))
+            run(BTHIDCONTROL, '-a', dev.addr, 'Forget')
+            self.start_hidd(restart=True)
 
     # -- HCI events
     def on_event(self, ev, p):
@@ -1446,16 +2276,20 @@ class Core:
             elif op == opcode(OP_AUTH_REQ) and self.pairing:
                 self.finish_pairing(BluezError('AuthenticationFailed', 'HCI status 0x%02x' % status))
             return
-        if ev in (0x13, 0x08, 0x1b, 0x14, 0x1d):   # pkts completed, encryption, max slots, mode, pkt type
+        if ev == 0x12:                       # role change
+            return self.on_role(p[0], bytes_to_addr(p[1:7]), p[7])
+        if ev in (0x13, 0x1b, 0x14, 0x1d):   # pkts completed, max slots, mode, pkt type
             return
-        dbg('HCI event %02x %s' % (ev, p.hex()))
+        if ev != 0x3e:
+            dbg('HCI event %02x %s' % (ev, p.hex()))
         if ev == 0x01:                       # inquiry complete
             self.inquiry_running = False
             if self.discovering:
                 if self.name_queue:
                     self.next_name()
                 else:
-                    GLib.timeout_add(300, self.inquiry)
+                    # nobody can find us during an inquiry, and music stutters
+                    GLib.timeout_add(6000 if self.music() else 2500, self.inquiry)
         elif ev == 0x02:                     # inquiry result
             for k in range(p[0]):
                 r = p[1 + 14 * k:15 + 14 * k]
@@ -1496,6 +2330,11 @@ class Core:
             if cls and not dev.info.get('class'):
                 dev.info['class'] = cls
                 dev.changed(IF_DEVICE, 'Class', 'Icon')
+        elif ev == 0x3e:                     # LE meta event
+            if p[0] == 0x02:
+                self.on_le_reports(p[1:])
+            elif p[0] in (0x01, 0x0a) and p[1] == 0 and p[4] == 0:     # connected, we are Central
+                self.on_le_connected(struct.unpack('<H', p[2:4])[0] & 0x0fff, bytes_to_addr(p[6:12]))
         elif ev == 0x05:                     # disconnection complete
             if p[0] == 0:
                 self.on_disconnected(struct.unpack('<H', p[1:3])[0], p[3])
@@ -1508,6 +2347,20 @@ class Core:
                 self._name_done(addr, name)
             elif name:
                 self.found(addr, name=name)
+        elif ev == 0x08:                     # encryption change
+            self.on_encrypted(p[0], struct.unpack('<H', p[1:3])[0], p[3])
+        elif ev == 0x31:
+            self.on_io_request(bytes_to_addr(p[0:6]))
+        elif ev == 0x32:
+            self.on_io_response(bytes_to_addr(p[0:6]), p[6])
+        elif ev == 0x33:
+            self.on_confirm_request(bytes_to_addr(p[0:6]), struct.unpack('<I', p[6:10])[0])
+        elif ev == 0x34:
+            self.on_passkey_request(bytes_to_addr(p[0:6]))
+        elif ev == 0x36:
+            self.on_ssp_complete(p[0], bytes_to_addr(p[1:7]))
+        elif ev == 0x3b:
+            self.on_passkey_notify(bytes_to_addr(p[0:6]), struct.unpack('<I', p[6:10])[0])
         elif ev == 0x16:
             self.on_pin_request(bytes_to_addr(p[0:6]))
         elif ev == 0x17:
@@ -1516,6 +2369,8 @@ class Core:
             self.on_link_key(bytes_to_addr(p[0:6]), p[6:22], p[22] if len(p) > 22 else 0)
 
     def shutdown(self):
+        self.stop_hidd()
+        self.stop_lesec()
         for dev in self.devices.values():
             self.stop_audio(dev)
 

@@ -154,7 +154,7 @@ class Helper:
                 'portable': 'audio-speakers', 'hifi': 'audio-speakers',
                 'car': 'audio-car'}.get(ff, 'audio-headset')
         common = "device.bus=bluetooth device.form_factor=%s device.icon_name=%s-bluetooth api.bluez5.path=%s" % (ff, icon, d.path)
-        args = ['module-oss', 'device=' + dsp, 'mmap=0', 'fragments=16', 'fragment_size=1024', 'sink_name=' + d.sink,
+        args = ['module-oss', 'device=' + dsp, 'mmap=0', 'rate=48000', 'fragments=16', 'fragment_size=1024', 'sink_name=' + d.sink,
                 'sink_properties="device.description=\'%s\' %s"' % (d.name(), common)]
         if d.has_hfp():
             args += ['record=1', 'source_name=' + d.source,
@@ -182,9 +182,11 @@ class Helper:
         d.want_hfp = False
 
     def unload_stale(self):
-        for m in pactl('list', 'modules', json_out=True) or []:
-            if m.get('name') == 'module-oss' and 'bluez_output.' in (m.get('argument') or ''):
-                pactl('unload-module', str(m.get('index')))
+        # the JSON output of "list modules" has no module index
+        for line in (pactl('list', 'short', 'modules') or '').splitlines():
+            f = line.split('\t')
+            if len(f) > 2 and f[1] == 'module-oss' and 'bluez_output.' in f[2]:
+                pactl('unload-module', f[0])
 
     # -- headset autoswitch
     def start_subscribe(self):
@@ -199,6 +201,7 @@ class Helper:
         # wait until the (new) pulse server answers, then reload our sinks
         if pactl('info') is None:
             return True
+        self.unload_stale()      # only "pactl subscribe" may have died, not pulse
         self.start_subscribe()
         for d in list(self.devs.values()):
             self.sync(d)

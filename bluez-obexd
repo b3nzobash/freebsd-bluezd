@@ -1,0 +1,915 @@
+#!/usr/local/bin/python3.12 -I
+# bluez-obexd — org.bluez.obex on the session bus for FreeBSD, so that the
+# file transfer parts of KDE Bluedevil work unmodified: "Send files", the
+# prompt for incoming files, and browsing a phone (obexftp:/).
+#
+# OBEX over RFCOMM.  Client: Object Push and File Transfer.  Server: Object
+# Push on RFCOMM channel 9; bluezd (root) announces that channel in SDP.
+# Every connection has its own thread; D-Bus objects are touched only from
+# the main loop.
+
+import os, sys, queue, socket, struct, tempfile, threading, time, syslog
+import mimetypes
+import xml.etree.ElementTree as ET
+import warnings
+warnings.filterwarnings('ignore', category=DeprecationWarning)
+import dbus, dbus.service, dbus.mainloop.glib
+from gi.repository import GLib
+
+OPP_CHANNEL = 9
+TEST_PORT = int(os.environ.get('OBEXD_TEST_PORT', '0'))   # TCP instead of Bluetooth
+MAX_PACKET = 0x7ff0
+IO_TIMEOUT = 60
+
+BASE = '/org/bluez/obex'
+IF_CLIENT = 'org.bluez.obex.Client1'
+IF_AGENTMGR = 'org.bluez.obex.AgentManager1'
+IF_AGENT = 'org.bluez.obex.Agent1'
+IF_SESSION = 'org.bluez.obex.Session1'
+IF_TRANSFER = 'org.bluez.obex.Transfer1'
+IF_OPP = 'org.bluez.obex.ObjectPush1'
+IF_FTP = 'org.bluez.obex.FileTransfer1'
+IF_PROPS = 'org.freedesktop.DBus.Properties'
+IF_OM = 'org.freedesktop.DBus.ObjectManager'
+
+UUID_OPP = '00001105-0000-1000-8000-00805f9b34fb'
+UUID_FTP = '00001106-0000-1000-8000-00805f9b34fb'
+FTP_TARGET = bytes.fromhex('F9EC7BC4953C11D2984E525400DC9E09')
+
+CONNECT, DISCONNECT, PUT, GET, SETPATH, ABORT = 0x80, 0x81, 0x02, 0x03, 0x85, 0xff
+FINAL = 0x80
+H_NAME, H_TYPE, H_LENGTH, H_TARGET, H_BODY, H_END, H_WHO, H_CONNID = \
+    0x01, 0x42, 0xc3, 0x46, 0x48, 0x49, 0x4a, 0xcb
+R_CONTINUE, R_OK = 0x90, 0xa0
+ERRORS = {0xc0: 'Bad request', 0xc1: 'Unauthorized', 0xc3: 'Forbidden', 0xc4: 'Not found',
+          0xc6: 'Not acceptable', 0xc9: 'Conflict', 0xcd: 'Entity too large',
+          0xcf: 'Unsupported media type', 0xd0: 'Internal server error',
+          0xd1: 'Not Implemented', 0xd3: 'Service unavailable', 0xe0: 'Database full'}
+
+
+def log(msg):
+    syslog.syslog(syslog.LOG_INFO, msg)
+    if '-d' in sys.argv:
+        print(time.strftime('%H:%M:%S'), msg, file=sys.stderr, flush=True)
+
+
+class ObexError(dbus.exceptions.DBusException):
+    def __init__(self, msg, name='Failed'):
+        super().__init__(msg, name='org.bluez.obex.Error.' + name)
+
+
+class Cancelled(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- OBEX packets
+
+def hdr(hid, v):
+    kind = hid & 0xc0
+    if kind == 0x00:
+        b = (v + '\0').encode('utf-16-be') if v else b''
+        return struct.pack('>BH', hid, 3 + len(b)) + b
+    if kind == 0x40:
+        return struct.pack('>BH', hid, 3 + len(v)) + v
+    if kind == 0x80:
+        return struct.pack('>BB', hid, v)
+    return struct.pack('>BI', hid, v)
+
+
+def parse_headers(b):
+    out, i = {}, 0
+    while i < len(b):
+        hid = b[i]
+        kind = hid & 0xc0
+        if kind in (0x00, 0x40):
+            if i + 3 > len(b):
+                raise OSError('truncated OBEX header')
+            n = struct.unpack('>H', b[i + 1:i + 3])[0]
+            if n < 3 or i + n > len(b):
+                raise OSError('bad OBEX header length')
+            v = b[i + 3:i + n]
+            if kind == 0x00:
+                v = v.decode('utf-16-be', 'replace').rstrip('\0')
+            elif hid in (H_BODY, H_END):
+                v = out.get(hid, b'') + v
+            i += n
+        elif kind == 0x80:
+            v, i = b[i + 1:i + 2], i + 2
+        else:
+            if i + 5 > len(b):
+                raise OSError('truncated OBEX header')
+            v = struct.unpack('>I', b[i + 1:i + 5])[0]
+            i += 5
+        out[hid] = v
+    return out
+
+
+def recv_exact(s, n):
+    b = b''
+    while len(b) < n:
+        d = s.recv(n - len(b))
+        if not d:
+            raise OSError('connection closed')
+        b += d
+    return b
+
+
+def recv_packet(s):
+    h = recv_exact(s, 3)
+    n = struct.unpack('>H', h[1:3])[0]
+    if n < 3:
+        raise OSError('bad OBEX packet length')
+    return h[0], recv_exact(s, n - 3)
+
+
+def send_packet(s, code, body=b''):
+    s.sendall(struct.pack('>BH', code, 3 + len(body)) + body)
+
+
+# ---------------------------------------------------------------- SDP (client)
+
+def sdp_parse(b, i=0):
+    t, sz = b[i] >> 3, b[i] & 7
+    i += 1
+    if t == 0:
+        return None, i
+    if sz < 5:
+        n = (1, 2, 4, 8, 16)[sz]
+    else:
+        k = (1, 2, 4)[sz - 5]
+        n = int.from_bytes(b[i:i + k], 'big')
+        i += k
+    v = b[i:i + n]
+    i += n
+    if t in (6, 7):
+        out, j = [], 0
+        while j < len(v):
+            x, j = sdp_parse(v, j)
+            out.append(x)
+        return out, i
+    if t in (1, 2):
+        return int.from_bytes(v, 'big', signed=t == 2), i
+    if t == 3:
+        return ('uuid', int.from_bytes(v[:4], 'big') if len(v) > 2 else int.from_bytes(v, 'big')), i
+    return v, i
+
+
+def rfcomm_channel(addr, uuid16):
+    """RFCOMM channel of a service, from the device's SDP server."""
+    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+    s.settimeout(25)
+    try:
+        s.connect((addr, 1))
+        cont, data, tid = b'\0', b'', 1
+        while True:
+            p = b'\x35\x03\x19' + struct.pack('>HH', uuid16, 0xffff) + b'\x35\x03\x09\x00\x04' + cont
+            s.send(struct.pack('>BHH', 6, tid, len(p)) + p)
+            tid += 1
+            r = s.recv(65536)
+            if len(r) < 7 or r[0] != 7:
+                raise OSError('SDP error')
+            n = struct.unpack('>H', r[5:7])[0]
+            data += r[7:7 + n]
+            cont = r[7 + n:]
+            if not cont or cont[0] == 0:
+                break
+    finally:
+        s.close()
+    for rec in sdp_parse(data)[0] or []:
+        for proto in dict(zip(rec[0::2], rec[1::2])).get(4) or []:
+            if len(proto) > 1 and proto[0] == ('uuid', 3):
+                return proto[1]
+    raise OSError('the device does not offer this service')
+
+
+# ---------------------------------------------------------------- D-Bus base
+
+def pd(d):
+    return dbus.Dictionary(d, signature='sv')
+
+
+class Obj(dbus.service.Object):
+    def __init__(self, core, path):
+        self.core, self.path = core, path
+        super().__init__(core.bus, path)
+
+    def interfaces(self):
+        return {}
+
+    @dbus.service.method(IF_PROPS, in_signature='ss', out_signature='v')
+    def Get(self, iface, name):
+        try:
+            return self.interfaces()[iface][name]
+        except KeyError:
+            raise dbus.exceptions.DBusException('No such property ' + name,
+                                                name='org.freedesktop.DBus.Error.InvalidArgs')
+
+    @dbus.service.method(IF_PROPS, in_signature='s', out_signature='a{sv}')
+    def GetAll(self, iface):
+        return pd(self.interfaces().get(iface, {}))
+
+    @dbus.service.method(IF_PROPS, in_signature='ssv')
+    def Set(self, iface, name, value):
+        raise dbus.exceptions.DBusException('Read-only',
+                                            name='org.freedesktop.DBus.Error.PropertyReadOnly')
+
+    @dbus.service.signal(IF_PROPS, signature='sa{sv}as')
+    def PropertiesChanged(self, iface, changed, invalidated):
+        pass
+
+
+class Transfer(Obj):
+    def __init__(self, session, name, filename='', size=None, mime=''):
+        self.session, self.name, self.filename = session, name, filename
+        self.size, self.mime, self.status, self.done = size, mime, 'queued', 0
+        self.cancelled = threading.Event()
+        self.last_signal = 0
+        session.ntransfers += 1
+        super().__init__(session.core, '%s/transfer%d' % (session.path, session.ntransfers - 1))
+        session.transfers.append(self)
+        session.core.root.added(self)
+
+    def interfaces(self):
+        d = {'Status': dbus.String(self.status), 'Session': dbus.ObjectPath(self.session.path),
+             'Name': dbus.String(self.name), 'Transferred': dbus.UInt64(self.done)}
+        if self.size is not None:
+            d['Size'] = dbus.UInt64(self.size)
+        if self.filename:
+            d['Filename'] = dbus.String(self.filename)
+        if self.mime:
+            d['Type'] = dbus.String(self.mime)
+        return {IF_TRANSFER: d}
+
+    @dbus.service.method(IF_TRANSFER, sender_keyword='sender')
+    def Cancel(self, sender=None):
+        if self.status in ('complete', 'error'):
+            raise ObexError('Transfer is over')
+        self.cancelled.set()
+
+    @dbus.service.method(IF_TRANSFER)
+    def Suspend(self):
+        raise ObexError('Not Implemented', 'NotSupported')
+
+    @dbus.service.method(IF_TRANSFER)
+    def Resume(self):
+        raise ObexError('Not Implemented', 'NotSupported')
+
+    # called from worker threads
+    def progress(self, n):
+        self.done = n
+        now = time.monotonic()
+        if now - self.last_signal > 0.3:
+            self.last_signal = now
+            GLib.idle_add(self._emit, {'Transferred': dbus.UInt64(n)})
+
+    def set_status(self, st):
+        def go():
+            self.status = st
+            ch = {'Status': dbus.String(st)}
+            if st == 'complete':
+                ch = {'Transferred': dbus.UInt64(self.done), **ch}
+            self._emit(ch)
+            if st in ('complete', 'error'):
+                GLib.timeout_add_seconds(5, self.drop)
+        GLib.idle_add(go)
+
+    def set_size(self, n):
+        self.size = n
+        GLib.idle_add(self._emit, {'Size': dbus.UInt64(n)})
+
+    def _emit(self, ch):
+        if self in self.session.transfers:
+            self.PropertiesChanged(IF_TRANSFER, pd(ch), dbus.Array([], signature='s'))
+        return False
+
+    def drop(self):
+        if self in self.session.transfers:
+            self.session.transfers.remove(self)
+            self.core.root.removed(self)
+            self.remove_from_connection()
+        return False
+
+    def check(self):
+        if self.cancelled.is_set():
+            raise Cancelled()
+
+
+class SessionBase(Obj):
+    kind = 'client'
+
+    def __init__(self, core, dest, target, channel):
+        self.dest, self.target, self.channel = dest.upper(), target, channel
+        self.transfers, self.ntransfers = [], 0
+        core.nsessions += 1
+        super().__init__(core, '%s/%s/session%d' % (BASE, self.kind, core.nsessions - 1))
+
+    def props(self):
+        return {'Source': dbus.String(self.core.source), 'Destination': dbus.String(self.dest),
+                'Channel': dbus.Byte(self.channel), 'Target': dbus.String(self.target),
+                'Root': dbus.String('')}
+
+    def publish(self):
+        self.core.sessions[self.path] = self
+        self.core.root.added(self)
+
+    def unpublish(self):
+        if self.core.sessions.pop(self.path, None) is None:
+            return
+        for t in list(self.transfers):
+            t.drop()
+        self.core.root.removed(self)
+        self.remove_from_connection()
+
+    @dbus.service.method(IF_SESSION, out_signature='s')
+    def GetCapabilities(self):
+        raise ObexError('Not Implemented', 'NotSupported')
+
+
+# ---------------------------------------------------------------- client
+
+class ClientSession(SessionBase):
+    def __init__(self, core, dest, target, channel, sock, owner):
+        super().__init__(core, dest, target, channel)
+        self.sock, self.owner = sock, owner
+        self.max, self.connid = 255, None
+        self.jobs = queue.Queue()
+        self.dead = False
+        self.watch = core.bus.watch_name_owner(owner, lambda o: o or self.close()) if owner else None
+
+    def interfaces(self):
+        d = {IF_SESSION: self.props()}
+        d[IF_FTP if self.target == UUID_FTP else IF_OPP] = {}
+        return d
+
+    # -- OBEX, in the worker thread
+    def request(self, code, body=b''):
+        send_packet(self.sock, code, body)
+        return recv_packet(self.sock)
+
+    def cid(self):
+        return hdr(H_CONNID, self.connid) if self.connid is not None else b''
+
+    def obex_connect(self):
+        h = hdr(H_TARGET, FTP_TARGET) if self.target == UUID_FTP else b''
+        r, b = self.request(CONNECT, struct.pack('>BBH', 0x10, 0, MAX_PACKET) + h)
+        if r != R_OK or len(b) < 4:
+            raise OSError(ERRORS.get(r, 'OBEX connect refused (0x%02x)' % r))
+        self.max = max(255, min(MAX_PACKET, struct.unpack('>H', b[2:4])[0]))
+        self.connid = parse_headers(b[4:]).get(H_CONNID)
+
+    def simple(self, code, body):
+        r, b = self.request(code, body)
+        if r != R_OK:
+            raise ObexError(ERRORS.get(r, 'OBEX error 0x%02x' % r))
+        return b
+
+    def abort(self):
+        try:
+            self.request(ABORT, self.cid())
+        except OSError:
+            self.dead = True
+
+    def do_put(self, t, path):
+        with open(path, 'rb') as f:
+            t.set_status('active')
+            first = self.cid() + hdr(H_NAME, t.name)
+            if t.mime:
+                first += hdr(H_TYPE, t.mime.encode() + b'\0')
+            first += hdr(H_LENGTH, min(t.size, 0xffffffff))
+            head, sent, last = first, 0, False
+            while not last:
+                t.check()
+                room = self.max - 3 - len(head) - 3
+                if room < 32:                     # the headers fill a packet of their own
+                    r, _ = self.request(PUT, head)
+                    data = None
+                else:
+                    data = f.read(room)
+                    last = sent + len(data) >= t.size or not data
+                    r, _ = self.request(PUT | (FINAL if last else 0),
+                                        head + hdr(H_END if last else H_BODY, data))
+                head = b''
+                if r != (R_OK if last else R_CONTINUE):
+                    raise ObexError(ERRORS.get(r, 'OBEX error 0x%02x' % r))
+                if data:
+                    sent += len(data)
+                    t.progress(sent)
+
+    def get_body(self, head, sink, t=None):
+        n = 0
+        while True:
+            if t:
+                t.check()
+            r, b = self.request(GET | FINAL, head)
+            head = b''
+            if r not in (R_OK, R_CONTINUE):
+                raise ObexError(ERRORS.get(r, 'OBEX error 0x%02x' % r))
+            h = parse_headers(b)
+            if t and H_LENGTH in h:
+                t.set_size(h[H_LENGTH])
+            for k in (H_BODY, H_END):
+                if h.get(k):
+                    sink(h[k])
+                    n += len(h[k])
+            if t:
+                t.progress(n)
+            if r == R_OK:
+                return n
+
+    def do_get(self, t, path):
+        t.set_status('active')
+        with open(path, 'wb') as f:
+            try:
+                self.get_body(self.cid() + hdr(H_NAME, t.name), f.write, t)
+            except BaseException:
+                os.unlink(path)
+                raise
+
+    def do_list(self):
+        out = []
+        self.get_body(self.cid() + hdr(H_TYPE, b'x-obex/folder-listing\0'), out.append)
+        items = []
+        for e in ET.fromstring(b''.join(out)):
+            if e.tag not in ('folder', 'file') or not e.get('name'):
+                continue
+            d = {'Type': dbus.String(e.tag), 'Name': dbus.String(e.get('name'))}
+            for k, v in e.attrib.items():
+                if k == 'size' and v.isdigit():
+                    d['Size'] = dbus.UInt64(int(v))
+                elif k not in ('name', 'size', 'type'):
+                    d[k.capitalize()] = dbus.String(v)
+            items.append(pd(d))
+        return dbus.Array(items, signature='a{sv}')
+
+    def do_cd(self, path):
+        def setpath(flags, name):
+            self.simple(SETPATH, bytes([flags, 0]) + self.cid() + (hdr(H_NAME, name) if name is not None else b''))
+        if path == '' or path.startswith('/'):
+            setpath(2, '')
+        for c in path.split('/'):
+            if c == '..':
+                setpath(3, None)
+            elif c and c != '.':
+                setpath(2, c)
+
+    def worker(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                break
+            job()
+        if not self.dead:
+            try:
+                self.sock.settimeout(3)
+                self.request(DISCONNECT, self.cid())
+            except OSError:
+                pass
+        self.sock.close()
+
+    # -- main loop side
+    def close(self):
+        if self.watch:
+            self.watch.cancel()
+            self.watch = None
+        for t in self.transfers:
+            t.cancelled.set()
+        self.jobs.put(None)
+        self.unpublish()
+
+    def call(self, fn, ok, err):
+        """Run fn in the worker, answer the D-Bus call with its result."""
+        def job():
+            try:
+                if self.dead:
+                    raise OSError('connection closed')
+                r = fn()
+                GLib.idle_add(lambda: ok(*(() if r is None else (r,))) and False)
+            except OSError as e:
+                self.dead = True
+                GLib.idle_add(lambda e=e: err(ObexError(str(e))) and False)
+            except Exception as e:
+                e = e if isinstance(e, ObexError) else ObexError(str(e))
+                GLib.idle_add(lambda e=e: err(e) and False)
+        self.jobs.put(job)
+
+    def transfer(self, t, fn, *args):
+        def job():
+            try:
+                time.sleep(0.2)          # let the caller subscribe to the new object
+                if self.dead:
+                    raise OSError('connection closed')
+                t.check()
+                fn(t, *args)
+                t.set_status('complete')
+                log('%s %s: done, %d bytes' % (self.dest, t.name, t.done))
+            except Cancelled:
+                if t.status == 'active':
+                    self.abort()
+                t.set_status('error')
+            except Exception as e:
+                if isinstance(e, OSError) and not isinstance(e, FileNotFoundError):
+                    self.dead = True
+                log('%s %s: %s' % (self.dest, t.name, e))
+                t.set_status('error')
+        self.jobs.put(job)
+        return dbus.ObjectPath(t.path), pd(t.interfaces()[IF_TRANSFER])
+
+    def send(self, path, name=''):
+        path = str(path)
+        if not os.path.isfile(path) or not os.access(path, os.R_OK):
+            raise ObexError('Cannot read ' + path, 'InvalidArguments')
+        t = Transfer(self, str(name) or os.path.basename(path), path, os.path.getsize(path),
+                     mimetypes.guess_type(path)[0] or '')
+        return self.transfer(t, self.do_put, path)
+
+    def need(self, target):
+        if self.target != target:
+            raise ObexError('Wrong kind of session', 'NotSupported')
+
+    @dbus.service.method(IF_OPP, in_signature='s', out_signature='oa{sv}')
+    def SendFile(self, source):
+        self.need(UUID_OPP)
+        return self.send(source)
+
+    @dbus.service.method(IF_OPP, in_signature='s', out_signature='oa{sv}')
+    def PullBusinessCard(self, target):
+        raise ObexError('Not Implemented', 'NotSupported')
+
+    @dbus.service.method(IF_OPP, in_signature='ss', out_signature='oa{sv}')
+    def ExchangeBusinessCards(self, client, target):
+        raise ObexError('Not Implemented', 'NotSupported')
+
+    @dbus.service.method(IF_FTP, in_signature='s', async_callbacks=('ok', 'err'))
+    def ChangeFolder(self, folder, ok, err):
+        self.call(lambda: self.do_cd(str(folder)), ok, err)
+
+    @dbus.service.method(IF_FTP, in_signature='s', async_callbacks=('ok', 'err'))
+    def CreateFolder(self, folder, ok, err):
+        self.call(lambda: self.simple(SETPATH, b'\0\0' + self.cid() + hdr(H_NAME, str(folder))) and None, ok, err)
+
+    @dbus.service.method(IF_FTP, out_signature='aa{sv}', async_callbacks=('ok', 'err'))
+    def ListFolder(self, ok, err):
+        self.call(self.do_list, ok, err)
+
+    @dbus.service.method(IF_FTP, in_signature='ss', out_signature='oa{sv}')
+    def GetFile(self, target, source):
+        self.need(UUID_FTP)
+        target = str(target)
+        if not target:
+            fd, target = tempfile.mkstemp(prefix='obex-')
+            os.close(fd)
+        return self.transfer(Transfer(self, str(source), target), self.do_get, target)
+
+    @dbus.service.method(IF_FTP, in_signature='ss', out_signature='oa{sv}')
+    def PutFile(self, source, target):
+        self.need(UUID_FTP)
+        return self.send(source, target)
+
+    @dbus.service.method(IF_FTP, in_signature='ss')
+    def CopyFile(self, source, target):
+        raise ObexError('Not Implemented')
+
+    @dbus.service.method(IF_FTP, in_signature='ss')
+    def MoveFile(self, source, target):
+        raise ObexError('Not Implemented')
+
+    @dbus.service.method(IF_FTP, in_signature='s', async_callbacks=('ok', 'err'))
+    def Delete(self, name, ok, err):
+        self.call(lambda: self.simple(PUT | FINAL, self.cid() + hdr(H_NAME, str(name))) and None, ok, err)
+
+
+# ---------------------------------------------------------------- server
+
+class ServerSession(SessionBase):
+    """A device pushing files to us."""
+    kind = 'server'
+
+    def interfaces(self):
+        return {IF_SESSION: self.props()}
+
+
+def on_main(fn):
+    """Run fn in the main loop and return its result to this thread."""
+    box, ev = [], threading.Event()
+
+    def go():
+        try:
+            box.append((fn(), None))
+        except Exception as e:
+            box.append((None, e))
+        ev.set()
+        return False
+    GLib.idle_add(go)
+    ev.wait()
+    if box[0][1]:
+        raise box[0][1]
+    return box[0][0]
+
+
+class Incoming:
+    def __init__(self, core, sock, peer):
+        self.core, self.sock, self.peer = core, sock, peer
+        self.session = None
+        self.max = 255
+
+    def run(self):
+        try:
+            self.sock.settimeout(IO_TIMEOUT * 5)
+            self.serve()
+        except OSError as e:
+            log('incoming %s: %s' % (self.peer, e))
+        finally:
+            self.sock.close()
+            if self.session:
+                s = self.session
+                # KDE still looks at the finished transfer for a moment
+                GLib.idle_add(lambda: GLib.timeout_add_seconds(5, lambda: s.unpublish() and False) and False)
+
+    def serve(self):
+        while True:
+            op, b = recv_packet(self.sock)
+            if op == CONNECT:
+                if len(b) < 4:
+                    return send_packet(self.sock, 0xc0)
+                if H_TARGET in parse_headers(b[4:]):     # File Transfer and others: not offered
+                    send_packet(self.sock, 0xc3, struct.pack('>BBH', 0x10, 0, MAX_PACKET))
+                    continue
+                send_packet(self.sock, R_OK, struct.pack('>BBH', 0x10, 0, MAX_PACKET))
+            elif op in (PUT, PUT | FINAL):
+                self.receive(op, b)
+            elif op == DISCONNECT:
+                return send_packet(self.sock, R_OK)
+            elif op == ABORT:
+                send_packet(self.sock, R_OK)
+            else:
+                send_packet(self.sock, 0xd1)
+
+    def authorize(self, t):
+        """Ask the agent; the path to write to, or None."""
+        box, ev = [], threading.Event()
+
+        def answer(path):
+            box.append(str(path) if path else None)
+            ev.set()
+
+        def ask():
+            if not self.core.agent:
+                answer(None)
+                return False
+            sender, path = self.core.agent[:2]
+            self.core.bus.call_async(sender, path, IF_AGENT, 'AuthorizePush', 'o',
+                                     [dbus.ObjectPath(t.path)], answer, lambda e: answer(None), timeout=120)
+            return False
+        GLib.idle_add(ask)
+        ev.wait(125)
+        return box[0] if box else None
+
+    def receive(self, op, b):
+        h = parse_headers(b)
+        while H_NAME not in h and op == PUT:             # headers may take several packets
+            send_packet(self.sock, R_CONTINUE)
+            op, b = recv_packet(self.sock)
+            if op == ABORT:
+                return send_packet(self.sock, R_OK)
+            if op not in (PUT, PUT | FINAL):
+                return send_packet(self.sock, 0xc0)
+            h.update(parse_headers(b))
+        name = os.path.basename(h.get(H_NAME, '').replace('\\', '/')).replace('\0', '')
+        if name in ('', '.', '..') or (H_BODY not in h and H_END not in h and op != PUT):
+            return send_packet(self.sock, 0xc0)          # nameless, or a delete request
+
+        def make():
+            if not self.session:
+                self.session = ServerSession(self.core, self.peer, UUID_OPP, OPP_CHANNEL)
+                self.session.publish()
+            return Transfer(self.session, name, '', h.get(H_LENGTH),
+                            h.get(H_TYPE, b'').rstrip(b'\0').decode('ascii', 'replace'))
+        t = on_main(make)
+        path = self.authorize(t)
+        if not path:
+            t.set_status('error')
+            return send_packet(self.sock, 0xc3)
+        if not os.path.isabs(path):
+            path = os.path.join(os.path.expanduser('~/.cache/obexd'), os.path.basename(path))
+        t.filename = path
+        n = 0
+        try:
+            # KDE names a file in ~/.cache/obexd and counts on us to have that
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            f = open(path, 'wb')
+        except OSError as e:
+            log('cannot write %s: %s' % (path, e))
+            t.set_status('error')
+            return send_packet(self.sock, 0xd0)
+        try:
+            with f:
+                t.set_status('active')
+                while True:
+                    for k in (H_BODY, H_END):
+                        if h.get(k):
+                            f.write(h[k])
+                            n += len(h[k])
+                    t.progress(n)
+                    t.check()
+                    if op == PUT | FINAL:
+                        break
+                    send_packet(self.sock, R_CONTINUE)
+                    op, b = recv_packet(self.sock)
+                    if op == ABORT:
+                        send_packet(self.sock, R_OK)
+                        raise Cancelled()
+                    if op not in (PUT, PUT | FINAL):
+                        raise OSError('unexpected OBEX request 0x%02x' % op)
+                    h = parse_headers(b)
+        except BaseException as e:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            t.set_status('error')
+            if isinstance(e, Cancelled):
+                if op != ABORT:                          # cancelled here
+                    send_packet(self.sock, 0xc1)
+                return
+            raise
+        t.set_status('complete')
+        send_packet(self.sock, R_OK)
+        log('received %s from %s, %d bytes' % (name, self.peer, n))
+
+
+# ---------------------------------------------------------------- service
+
+class Root(dbus.service.Object):
+    def __init__(self, core):
+        self.core = core
+        super().__init__(core.bus, '/')
+
+    @dbus.service.method(IF_OM, out_signature='a{oa{sa{sv}}}')
+    def GetManagedObjects(self):
+        objs = [self.core.client]
+        for s in self.core.sessions.values():
+            objs += [s] + s.transfers
+        return dbus.Dictionary({dbus.ObjectPath(o.path): self.ifs(o) for o in objs}, signature='oa{sa{sv}}')
+
+    @staticmethod
+    def ifs(o):
+        return dbus.Dictionary({i: pd(p) for i, p in o.interfaces().items()}, signature='sa{sv}')
+
+    @dbus.service.signal(IF_OM, signature='oa{sa{sv}}')
+    def InterfacesAdded(self, path, ifaces):
+        pass
+
+    @dbus.service.signal(IF_OM, signature='oas')
+    def InterfacesRemoved(self, path, ifaces):
+        pass
+
+    def added(self, o):
+        self.InterfacesAdded(dbus.ObjectPath(o.path), self.ifs(o))
+
+    def removed(self, o):
+        self.InterfacesRemoved(dbus.ObjectPath(o.path), dbus.Array(list(o.interfaces()), signature='s'))
+
+
+class Client(Obj):
+    def interfaces(self):
+        return {IF_CLIENT: {}, IF_AGENTMGR: {}}
+
+    @dbus.service.method(IF_CLIENT, in_signature='sa{sv}', out_signature='o',
+                         async_callbacks=('ok', 'err'), sender_keyword='sender')
+    def CreateSession(self, dest, args, ok, err, sender=None):
+        dest = str(dest).lower()
+        target = str(args.get('Target', 'opp')).lower()
+        target = {'opp': UUID_OPP, 'ftp': UUID_FTP}.get(target, target)
+        if target not in (UUID_OPP, UUID_FTP):
+            return err(ObexError('Target %s is not supported' % target, 'NotSupported'))
+        channel = int(args.get('Channel', 0))
+
+        def work():
+            sock = None
+            try:
+                sock, ch = self.core.connect(dest, target, channel)
+                s = on_main(lambda: ClientSession(self.core, dest, target, ch, sock, sender))
+                try:
+                    s.obex_connect()
+                except Exception:
+                    on_main(s.remove_from_connection)
+                    raise
+
+                def ready():
+                    s.publish()
+                    ok(dbus.ObjectPath(s.path))
+                on_main(ready)
+            except Exception as e:
+                if sock:
+                    sock.close()
+                log('session with %s failed: %s' % (dest, e))
+                GLib.idle_add(lambda e=e: err(ObexError('Unable to connect: %s' % e)) and False)
+                return
+            s.worker()
+        threading.Thread(target=work, daemon=True).start()
+
+    @dbus.service.method(IF_CLIENT, in_signature='o')
+    def RemoveSession(self, path):
+        s = self.core.sessions.get(str(path))
+        if not isinstance(s, ClientSession):
+            raise ObexError('No such session', 'InvalidArguments')
+        s.close()
+
+    @dbus.service.method(IF_AGENTMGR, in_signature='o', sender_keyword='sender')
+    def RegisterAgent(self, path, sender=None):
+        if self.core.agent:
+            raise ObexError('Already exists', 'AlreadyExists')
+        w = self.core.bus.watch_name_owner(sender, lambda o: o or self.core.drop_agent(sender))
+        self.core.agent = (sender, str(path), w)
+
+    @dbus.service.method(IF_AGENTMGR, in_signature='o', sender_keyword='sender')
+    def UnregisterAgent(self, path, sender=None):
+        if not self.core.agent or self.core.agent[:2] != (sender, str(path)):
+            raise ObexError('No such agent', 'DoesNotExist')
+        self.core.drop_agent(sender)
+
+
+class Core:
+    def __init__(self, bus):
+        self.bus = bus
+        self.sessions, self.nsessions, self.agent = {}, 0, None
+        self.source = '00:00:00:00:00:00'
+        self.root = Root(self)
+        self.client = Client(self, BASE)
+        threading.Thread(target=self.listen, daemon=True).start()
+        self.find_source()
+
+    def find_source(self):
+        """Address of the adapter: KDE looks devices up through it."""
+        def ok(a):
+            self.source = str(a)
+
+        def again(e):
+            GLib.timeout_add_seconds(10, lambda: self.find_source() and False)
+        try:
+            dbus.SystemBus().call_async('org.bluez', '/org/bluez/hci0', IF_PROPS, 'Get', 'ss',
+                                        ['org.bluez.Adapter1', 'Address'], ok, again)
+        except dbus.exceptions.DBusException as e:
+            again(e)
+
+    def drop_agent(self, sender):
+        if self.agent and self.agent[0] == sender:
+            self.agent[2].cancel()
+            self.agent = None
+
+    def connect(self, dest, target, channel):
+        if TEST_PORT:
+            s = socket.create_connection(('127.0.0.1', TEST_PORT), 5)
+            channel = channel or OPP_CHANNEL
+        else:
+            channel = channel or rfcomm_channel(dest, 0x1106 if target == UUID_FTP else 0x1105)
+            s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+            s.settimeout(25)
+            try:
+                s.connect((dest, channel))
+            except OSError:
+                s.close()
+                raise
+        # the first answer to a push waits for the person at the other end
+        s.settimeout(IO_TIMEOUT * 2)
+        return s, channel
+
+    def listen(self):
+        warned = False
+        while True:
+            try:
+                if TEST_PORT:
+                    s = socket.create_server(('127.0.0.1', TEST_PORT))
+                else:
+                    s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+                    s.bind(('00:00:00:00:00:00', OPP_CHANNEL))
+                    s.listen(2)
+                log('waiting for files on channel %d' % OPP_CHANNEL)
+                while True:
+                    c, peer = s.accept()
+                    addr = '02:00:00:00:00:01' if TEST_PORT else peer[0]
+                    threading.Thread(target=Incoming(self, c, addr).run, daemon=True).start()
+            except OSError as e:
+                if not warned:
+                    log('cannot receive files: %s' % e)
+                    warned = True
+                time.sleep(15)
+
+
+def main():
+    syslog.openlog('bluez-obexd', syslog.LOG_PID, syslog.LOG_DAEMON)
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    core = Core(bus)
+    try:
+        name = dbus.service.BusName('org.bluez.obex', bus, do_not_queue=True)
+    except dbus.exceptions.NameExistsException:
+        sys.exit('org.bluez.obex is already running')
+    loop = GLib.MainLoop()
+    bus.call_on_disconnection(lambda c: loop.quit())
+    loop.run()
+    del name, core
+
+
+if __name__ == '__main__':
+    main()
