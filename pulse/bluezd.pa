@@ -1,0 +1,10 @@
+### from freebsd-bluezd
+.nofail
+# a program that chose a device itself (Discord) stays on it when the default changes
+.ifexists module-keep-app-device.so
+load-module module-keep-app-device
+.endif
+# volume of OSS devices: even steps, more than 100% possible
+.ifexists module-software-volume.so
+load-module module-software-volume
+.endif
